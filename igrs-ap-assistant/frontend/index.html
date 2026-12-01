@@ -7,7 +7,8 @@
   <title>Registration &amp; Stamps · Government of Andhra Pradesh</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet" />
   <style>
     :root {
       --bg: #ffffff;
@@ -25,7 +26,9 @@
     }
 
 
-    *, *::before, *::after {
+    *,
+    *::before,
+    *::after {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
@@ -44,7 +47,17 @@
       -moz-osx-font-smoothing: grayscale;
     }
 
-    input, textarea, button, select, code, pre, kbd, samp, table, th, td {
+    input,
+    textarea,
+    button,
+    select,
+    code,
+    pre,
+    kbd,
+    samp,
+    table,
+    th,
+    td {
       font-family: var(--font-sans);
     }
 
@@ -91,11 +104,11 @@
 
     .topbar-inner {
       width: 100%;
-      max-width: 780px;
+      max-width: 1160px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 24px;
     }
 
     .brand {
@@ -103,11 +116,12 @@
       align-items: center;
       gap: 10px;
       min-width: 0;
+      flex-shrink: 1;
     }
 
     .brand-mark {
-      width: 24px;
-      height: 24px;
+      width: 26px;
+      height: 26px;
       border-radius: 6px;
       background: var(--ink);
       color: #ffffff;
@@ -138,14 +152,19 @@
 
     .reset-btn {
       appearance: none;
-      background: transparent;
+      background: #ffffff;
       border: 1px solid var(--border);
       color: var(--ink-secondary);
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 500;
-      padding: 6px 12px;
+      height: 32px;
+      padding: 0 12px;
       border-radius: 6px;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
       transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
       flex-shrink: 0;
     }
@@ -154,6 +173,430 @@
       background: var(--surface-subtle);
       border-color: var(--border-strong);
       color: var(--ink);
+    }
+
+    .pilot-banner {
+      background: #fffbeb;
+      border-bottom: 1px solid #fde68a;
+      color: #92400e;
+      font-size: 12px;
+      font-weight: 500;
+      text-align: center;
+      padding: 5px 16px;
+      line-height: 1.4;
+      flex-shrink: 0;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .tab-nav {
+      display: inline-flex;
+      align-items: center;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+      height: 32px;
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      appearance: none;
+      background: transparent;
+      border: none;
+      color: var(--ink-secondary);
+      font-size: 12.5px;
+      font-weight: 500;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+      transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .tab-btn.active {
+      background: #ffffff;
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .auth-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .auth-pill.signed-in {
+      padding: 0 10px;
+      color: #065f46;
+      background: #ecfdf5;
+      border-color: #a7f3d0;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Feedback Bar */
+    .feedback-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .feedback-btn {
+      appearance: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .feedback-btn:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+
+    .feedback-btn.selected {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: #eff6ff;
+    }
+
+    .feedback-status {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .feedback-note-wrap {
+      display: flex;
+      gap: 6px;
+      width: 100%;
+      margin-top: 6px;
+    }
+
+    .feedback-note-input {
+      flex: 1;
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    /* Governance Panel */
+    .governance-panel {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 20px 40px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .gov-inner {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .gov-stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+
+    .gov-stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+
+    .gov-stat-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 4px;
+    }
+
+    .gov-stat-val {
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .gov-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      overflow-x: auto;
+    }
+
+    .gov-card h2 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
+    .gov-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    .gov-table th,
+    .gov-table td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .gov-table th {
+      font-weight: 600;
+      color: var(--ink-secondary);
+      background: var(--surface-subtle);
+    }
+
+    .approve-btn {
+      appearance: none;
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .approve-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .gov-action-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+    }
+
+    .reject-btn,
+    .revert-btn {
+      appearance: none;
+      background: #ffffff;
+      color: #b91c1c;
+      border: 1px solid #fecaca;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .reject-btn:hover:not(:disabled),
+    .revert-btn:hover:not(:disabled) {
+      background: #fef2f2;
+      border-color: #f87171;
+    }
+
+    .reject-btn:disabled,
+    .revert-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .gov-msg {
+      font-size: 13px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #ecfdf5;
+      color: #065f46;
+      border: 1px solid #a7f3d0;
+    }
+
+    .gov-msg.error {
+      background: #fef2f2;
+      color: #991b1b;
+      border-color: #fecaca;
+    }
+
+    .gov-details-summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .gov-details-summary small {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+
+    .gov-form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .gov-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .gov-field.span-2 {
+      grid-column: span 2;
+    }
+
+    .gov-field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .gov-field input,
+    .gov-field select {
+      font: inherit;
+      font-size: 13px;
+      padding: 7px 10px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--ink);
+    }
+
+    .gov-form-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .fb-badge {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .fb-badge.up {
+      background: #ecfdf5;
+      color: #065f46;
+    }
+
+    .fb-badge.down {
+      background: #fef2f2;
+      color: #991b1b;
+    }
+
+    /* Login Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+
+    .modal-card {
+      width: 100%;
+      max-width: 380px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.16);
+    }
+
+    .modal-card h2 {
+      font-size: 17px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .modal-sub {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      margin-bottom: 14px;
+    }
+
+    .modal-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 12px;
+    }
+
+    .modal-field label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .modal-field input {
+      font: inherit;
+      font-size: 14px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .modal-error {
+      font-size: 12.5px;
+      color: #b91c1c;
+      margin-bottom: 10px;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 8px;
     }
 
     /* Scrollable Chat Feed */
@@ -236,7 +679,10 @@
     }
 
     /* Markdown Typography inside Assistant Messages */
-    .md h1, .md h2, .md h3, .md h4 {
+    .md h1,
+    .md h2,
+    .md h3,
+    .md h4 {
       font-weight: 600;
       letter-spacing: -0.015em;
       color: var(--ink);
@@ -245,13 +691,22 @@
       line-height: 1.35;
     }
 
-    .md > :first-child {
+    .md> :first-child {
       margin-top: 0;
     }
 
-    .md h2 { font-size: 17px; }
-    .md h3 { font-size: 15.5px; }
-    .md h4 { font-size: 14.5px; color: var(--ink-secondary); }
+    .md h2 {
+      font-size: 17px;
+    }
+
+    .md h3 {
+      font-size: 15.5px;
+    }
+
+    .md h4 {
+      font-size: 14.5px;
+      color: var(--ink-secondary);
+    }
 
     .md p {
       margin-bottom: 10px;
@@ -261,7 +716,8 @@
       margin-bottom: 0;
     }
 
-    .md ul, .md ol {
+    .md ul,
+    .md ol {
       margin: 8px 0 12px 20px;
     }
 
@@ -339,7 +795,8 @@
       border-bottom: none;
     }
 
-    .md td.num-col, .md th.num-col {
+    .md td.num-col,
+    .md th.num-col {
       text-align: right;
       white-space: nowrap;
     }
@@ -363,8 +820,17 @@
     }
 
     @keyframes pulse {
-      0%, 100% { opacity: 0.3; transform: scale(0.9); }
-      50% { opacity: 1; transform: scale(1.1); }
+
+      0%,
+      100% {
+        opacity: 0.3;
+        transform: scale(0.9);
+      }
+
+      50% {
+        opacity: 1;
+        transform: scale(1.1);
+      }
     }
 
     /* Bottom Composer */
@@ -440,15 +906,27 @@
       cursor: not-allowed;
     }
 
-    @media (max-width: 640px) {
-      .brand-sub { display: none; }
-      .empty-state { padding-top: 36px; }
-      .msg-user-bubble { max-width: 92%; }
+    @media (max-width: 760px) {
+      .brand-sub {
+        display: none;
+      }
+
+      .empty-state {
+        padding-top: 36px;
+      }
+
+      .msg-user-bubble {
+        max-width: 92%;
+      }
     }
   </style>
 </head>
+
 <body>
   <div class="app-shell">
+    <div class="pilot-banner">
+      Internal Advisory &amp; Audit Co-Pilot (Pilot) — Verify final levy in CARD PRIMME
+    </div>
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
@@ -458,7 +936,16 @@
             <span class="brand-sub">· Government of Andhra Pradesh</span>
           </span>
         </div>
-        <button id="resetBtn" class="reset-btn" type="button">Reset Chat</button>
+        <div class="topbar-actions">
+          <nav id="tabNav" class="tab-nav hidden" aria-label="Workspace Tabs">
+            <button id="tabChatBtn" class="tab-btn active" type="button">Advisory Chat</button>
+            <button id="tabGovBtn" class="tab-btn" type="button">Governance</button>
+          </nav>
+          <span id="authStatus" class="auth-pill">Guest</span>
+          <button id="loginBtn" class="reset-btn" type="button">Sign In</button>
+          <button id="logoutBtn" class="reset-btn hidden" type="button">Sign Out</button>
+          <button id="resetBtn" class="reset-btn" type="button">Reset Chat</button>
+        </div>
       </div>
     </header>
 
@@ -466,23 +953,224 @@
       <div id="chatColumn" class="chat-column">
         <section id="emptyState" class="empty-state">
           <h1>AP Registration &amp; Stamps Advisory</h1>
-          <p>Ask about deed duty rates, stamp duty and registration fee calculations, partition VSS rules, DAGPA adjustments, Section 22-A restrictions, or statutory enquiry procedures.</p>
+          <p>Ask about deed duty rates, stamp duty and registration fee calculations, partition VSS rules, DAGPA
+            adjustments, Section 22-A restrictions, or statutory enquiry procedures.</p>
         </section>
       </div>
     </main>
 
-    <footer class="composer-wrap">
+    <section id="governancePanel" class="governance-panel hidden">
+      <div class="gov-inner">
+        <div id="govMessage" class="gov-msg hidden"></div>
+        <div class="gov-stats">
+          <div class="gov-stat-card">
+            <div class="gov-stat-label">Verified Runtime Rates</div>
+            <div id="statVerified" class="gov-stat-val">—</div>
+          </div>
+          <div class="gov-stat-card">
+            <div class="gov-stat-label">Pending Review Rates</div>
+            <div id="statPending" class="gov-stat-val">—</div>
+          </div>
+          <div class="gov-stat-card">
+            <div class="gov-stat-label">Stage 7 RAG Records</div>
+            <div id="statRag" class="gov-stat-val">—</div>
+          </div>
+        </div>
+
+        <details id="draftRateDetails" class="gov-card">
+          <summary class="gov-details-summary">
+            <span>+ Submit Draft G.O. Rate (Maker)</span>
+            <small>Creates a PENDING_REVIEW schedule for verification without altering active rates</small>
+          </summary>
+          <form id="draftRateForm">
+            <div class="gov-form-grid">
+              <div class="gov-field">
+                <label for="drInstrument">Instrument Code *</label>
+                <input id="drInstrument" type="text" list="instrumentPresets" placeholder="e.g. 01_01" required />
+                <datalist id="instrumentPresets">
+                  <option value="01_01">Sale Deed</option>
+                  <option value="03_06">Gift to Family Member</option>
+                  <option value="04_02">Partition Among Family</option>
+                  <option value="04_02_AGRI_INTESTATE_LE_10L">Intestate Agri Partition <= 10L</option>
+                  <option value="07_01">Mortgage with Possession</option>
+                  <option value="09_05">GPA to Family</option>
+                </datalist>
+              </div>
+              <div class="gov-field">
+                <label for="drArticle">Article Ref *</label>
+                <input id="drArticle" type="text" placeholder="e.g. Article 47-A" required />
+              </div>
+              <div class="gov-field">
+                <label for="drArea">Jurisdiction / Area</label>
+                <select id="drArea">
+                  <option value="ALL">ALL</option>
+                  <option value="MUNICIPAL_CORP">MUNICIPAL_CORP</option>
+                  <option value="OTHER_MUNICIPALITY">OTHER_MUNICIPALITY</option>
+                  <option value="GRAM_PANCHAYAT">GRAM_PANCHAYAT</option>
+                  <option value="URBAN">URBAN</option>
+                  <option value="RURAL">RURAL</option>
+                </select>
+              </div>
+              <div class="gov-field">
+                <label for="drSubtype">Property Subtype</label>
+                <input id="drSubtype" type="text" value="ALL" required />
+              </div>
+              <div class="gov-field">
+                <label for="drBasis">Calculation Basis</label>
+                <select id="drBasis">
+                  <option value="MAX_MV_CONSID">MAX_MV_CONSID</option>
+                  <option value="MARKET_VALUE">MARKET_VALUE</option>
+                  <option value="VSS">VSS</option>
+                  <option value="SEPARATED_SHARE">SEPARATED_SHARE</option>
+                  <option value="LOAN_AMOUNT">LOAN_AMOUNT</option>
+                  <option value="TOTAL_RENT">TOTAL_RENT</option>
+                  <option value="AAR">AAR</option>
+                  <option value="HIGHER_EXCHANGE_MV">HIGHER_EXCHANGE_MV</option>
+                </select>
+              </div>
+              <div class="gov-field">
+                <label for="drEffectiveFrom">Effective From *</label>
+                <input id="drEffectiveFrom" type="date" required />
+              </div>
+              <div class="gov-field">
+                <label for="drSdType">Stamp Duty Type</label>
+                <select id="drSdType">
+                  <option value="PERCENT">PERCENT</option>
+                  <option value="FIXED">FIXED</option>
+                </select>
+              </div>
+              <div class="gov-field">
+                <label for="drSdVal">Stamp Duty (% or ₹) *</label>
+                <input id="drSdVal" type="number" step="0.0001" min="0" value="5" required />
+              </div>
+              <div class="gov-field">
+                <label for="drTdVal">Transfer Duty (%)</label>
+                <input id="drTdVal" type="number" step="0.0001" min="0" max="10" value="1.5" />
+              </div>
+              <div class="gov-field">
+                <label for="drRfType">Reg Fee Type</label>
+                <select id="drRfType">
+                  <option value="PERCENT">PERCENT</option>
+                  <option value="FIXED">FIXED</option>
+                </select>
+              </div>
+              <div class="gov-field">
+                <label for="drRfVal">Reg Fee (% or ₹) *</label>
+                <input id="drRfVal" type="number" step="0.0001" min="0" value="1" required />
+              </div>
+              <div class="gov-field">
+                <label for="drGoRef">G.O. Reference *</label>
+                <input id="drGoRef" type="text" placeholder="e.g. G.O.Ms.No. 478 dt. 05.12.2025" required />
+              </div>
+              <div class="gov-field span-2">
+                <label for="drCitation">Statutory / Gazette Citation *</label>
+                <input id="drCitation" type="text" placeholder="e.g. G.O.Ms.No. 478, Revenue (Registration-I) Dept., dt. 05.12.2025" minlength="4" required />
+              </div>
+              <div class="gov-field">
+                <label for="drNotes">Remarks (Optional)</label>
+                <input id="drNotes" type="text" placeholder="Gazette ref / supersession note" />
+              </div>
+            </div>
+            <div class="gov-form-actions">
+              <button id="drSubmitBtn" class="send-btn" type="submit">Save Draft as Pending Review</button>
+            </div>
+          </form>
+        </details>
+
+        <div class="gov-card">
+          <h2>Pending Review Duty Rates</h2>
+          <table class="gov-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Instrument</th>
+                <th>Authority &amp; Rule</th>
+                <th>Rate / Levy</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="pendingRatesBody">
+              <tr>
+                <td colspan="6">Loading pending rates...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="gov-card">
+          <h2>Recent Admin Governance Audit Log</h2>
+          <table class="gov-table">
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Action</th>
+                <th>Instrument</th>
+                <th>Reviewed By</th>
+                <th>Details</th>
+                <th>Undo</th>
+              </tr>
+            </thead>
+            <tbody id="govAuditBody">
+              <tr>
+                <td colspan="6">Loading audit trail...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="gov-card">
+          <h2>Officer Pilot Feedback &amp; Flags</h2>
+          <table class="gov-table">
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Rating</th>
+                <th>Officer / Role</th>
+                <th>Query</th>
+                <th>Correction Note</th>
+              </tr>
+            </thead>
+            <tbody id="govFeedbackBody">
+              <tr>
+                <td colspan="5">Loading officer feedback...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer id="composerWrap" class="composer-wrap">
       <form id="chatForm" class="composer-form">
-        <textarea
-          id="chatInput"
-          class="composer-input"
-          rows="1"
+        <textarea id="chatInput" class="composer-input" rows="1"
           placeholder="Ask any Andhra Pradesh registration, stamp duty, or statutory question..."
-          autocomplete="off"
-        ></textarea>
+          autocomplete="off"></textarea>
         <button id="sendBtn" class="send-btn" type="submit">Send</button>
       </form>
     </footer>
+  </div>
+
+  <div id="loginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+    <div class="modal-card">
+      <h2 id="loginModalTitle">Pilot Sign In</h2>
+      <p class="modal-sub">Sign in with your Officer or Admin pilot credentials configured on the server.</p>
+      <form id="loginForm">
+        <div class="modal-field">
+          <label for="loginUsername">Username</label>
+          <input id="loginUsername" type="text" autocomplete="username" required />
+        </div>
+        <div class="modal-field">
+          <label for="loginPassword">Password</label>
+          <input id="loginPassword" type="password" autocomplete="current-password" required />
+        </div>
+        <div id="loginError" class="modal-error hidden"></div>
+        <div class="modal-actions">
+          <button id="loginCancelBtn" class="reset-btn" type="button">Cancel</button>
+          <button id="loginSubmitBtn" class="send-btn" type="submit">Sign In</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script>
@@ -493,6 +1181,359 @@
     const chatInput = document.getElementById('chatInput');
     const sendBtn = document.getElementById('sendBtn');
     const resetBtn = document.getElementById('resetBtn');
+    const composerWrap = document.getElementById('composerWrap');
+    const tabNav = document.getElementById('tabNav');
+    const tabChatBtn = document.getElementById('tabChatBtn');
+    const tabGovBtn = document.getElementById('tabGovBtn');
+    const governancePanel = document.getElementById('governancePanel');
+    const govMessage = document.getElementById('govMessage');
+    const statVerified = document.getElementById('statVerified');
+    const statPending = document.getElementById('statPending');
+    const statRag = document.getElementById('statRag');
+    const pendingRatesBody = document.getElementById('pendingRatesBody');
+    const govAuditBody = document.getElementById('govAuditBody');
+    const govFeedbackBody = document.getElementById('govFeedbackBody');
+    const draftRateDetails = document.getElementById('draftRateDetails');
+    const draftRateForm = document.getElementById('draftRateForm');
+    const drEffectiveFrom = document.getElementById('drEffectiveFrom');
+    const drSubmitBtn = document.getElementById('drSubmitBtn');
+    const authStatus = document.getElementById('authStatus');
+    const loginBtn = document.getElementById('loginBtn');
+    const logoutBtn = document.getElementById('logoutBtn');
+    const loginModal = document.getElementById('loginModal');
+    const loginForm = document.getElementById('loginForm');
+    const loginUsername = document.getElementById('loginUsername');
+    const loginPassword = document.getElementById('loginPassword');
+    const loginError = document.getElementById('loginError');
+    const loginCancelBtn = document.getElementById('loginCancelBtn');
+
+    const AUTH_TOKEN_KEY = 'igrs_pilot_token';
+    const AUTH_USER_KEY = 'igrs_pilot_user';
+    const AUTH_ROLE_KEY = 'igrs_pilot_role';
+
+    function getAuthHeaders(extra = {}) {
+      const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+      if (token) {
+        return { ...extra, Authorization: `Bearer ${token}` };
+      }
+      return { ...extra };
+    }
+
+    function getCurrentUser() {
+      const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+      const username = sessionStorage.getItem(AUTH_USER_KEY);
+      const role = sessionStorage.getItem(AUTH_ROLE_KEY);
+      if (!token || !username || !role) return null;
+      return { token, username, role };
+    }
+
+    function clearAuth() {
+      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      sessionStorage.removeItem(AUTH_USER_KEY);
+      sessionStorage.removeItem(AUTH_ROLE_KEY);
+      syncAuthUI();
+    }
+
+    function switchTab(tab) {
+      const isGov = tab === 'governance' && getCurrentUser()?.role === 'ADMIN';
+      tabChatBtn.classList.toggle('active', !isGov);
+      tabGovBtn.classList.toggle('active', isGov);
+      chatScroll.classList.toggle('hidden', isGov);
+      composerWrap.classList.toggle('hidden', isGov);
+      governancePanel.classList.toggle('hidden', !isGov);
+      if (isGov) {
+        loadGovernanceData();
+      }
+    }
+
+    function syncAuthUI() {
+      const user = getCurrentUser();
+      if (user) {
+        authStatus.textContent = `${user.username} · ${user.role}`;
+        authStatus.classList.add('signed-in');
+        loginBtn.classList.add('hidden');
+        logoutBtn.classList.remove('hidden');
+        tabNav.classList.toggle('hidden', user.role !== 'ADMIN');
+      } else {
+        authStatus.textContent = 'Guest';
+        authStatus.classList.remove('signed-in');
+        loginBtn.classList.remove('hidden');
+        logoutBtn.classList.add('hidden');
+        tabNav.classList.add('hidden');
+        switchTab('chat');
+      }
+    }
+
+    async function verifyStoredSession() {
+      const user = getCurrentUser();
+      if (!user) {
+        syncAuthUI();
+        return;
+      }
+      try {
+        const res = await fetch('/api/auth/me', { headers: getAuthHeaders() });
+        if (!res.ok) {
+          clearAuth();
+          return;
+        }
+        const me = await res.json();
+        sessionStorage.setItem(AUTH_USER_KEY, me.username);
+        sessionStorage.setItem(AUTH_ROLE_KEY, me.role);
+      } catch (_) {
+        // Keep current state if transient network hiccup
+      }
+      syncAuthUI();
+    }
+
+    async function submitFeedback(queryText, replyText, rating, correctionNote, statusEl, upBtn, downBtn) {
+      try {
+        const res = await fetch('/api/feedback', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            query: queryText,
+            response: replyText,
+            rating,
+            correction_note: correctionNote || null,
+          }),
+        });
+        if (!res.ok) {
+          statusEl.textContent = 'Failed to save feedback.';
+          return;
+        }
+        upBtn.disabled = true;
+        downBtn.disabled = true;
+        upBtn.classList.toggle('selected', rating === 'UP');
+        downBtn.classList.toggle('selected', rating === 'DOWN');
+        statusEl.textContent = rating === 'UP' ? 'Marked accurate.' : 'Issue flagged for review.';
+      } catch (_) {
+        statusEl.textContent = 'Network error saving feedback.';
+      }
+    }
+
+    async function loadGovernanceData() {
+      govMessage.classList.add('hidden');
+      govMessage.classList.remove('error');
+      if (drEffectiveFrom && !drEffectiveFrom.value) {
+        drEffectiveFrom.value = new Date().toISOString().slice(0, 10);
+      }
+      try {
+        const [sysRes, ratesRes, verifiedRes, auditRes, fbRes] = await Promise.all([
+          fetch('/api/system-status'),
+          fetch('/api/admin/rates?verification_status=PENDING_REVIEW', { headers: getAuthHeaders() }),
+          fetch('/api/admin/rates?verification_status=VERIFIED', { headers: getAuthHeaders() }),
+          fetch('/api/admin/governance-audit', { headers: getAuthHeaders() }),
+          fetch('/api/admin/feedback', { headers: getAuthHeaders() }),
+        ]);
+
+        const verifiedIdSet = new Set();
+        if (verifiedRes.ok) {
+          const verifiedRows = await verifiedRes.json();
+          verifiedRows.forEach((v) => verifiedIdSet.add(v.id));
+        }
+
+        if (sysRes.ok) {
+          const sys = await sysRes.json();
+          statVerified.textContent = sys.verified_rates ?? '0';
+          statPending.textContent = sys.pending_review_rates ?? '0';
+          statRag.textContent = sys.stage7_rag_records ?? '0';
+        }
+
+        if (ratesRes.ok) {
+          const rates = await ratesRes.json();
+          if (!rates.length) {
+            pendingRatesBody.innerHTML = '<tr><td colspan="6">No pending duty rates awaiting review.</td></tr>';
+          } else {
+            pendingRatesBody.innerHTML = rates.map((r) => {
+              const levy = r.stamp_duty_type === 'FIXED'
+                ? `SD ₹${r.stamp_duty_value} / RF ₹${r.reg_fee_value}`
+                : `SD ${r.stamp_duty_value}% / RF ${r.reg_fee_value}%`;
+              const sourceDoc = r.authority_citation || 'IGRS Official Gazette Verification';
+              return `<tr>
+                <td>#${r.id}</td>
+                <td><code>${escapeHtml(r.instrument_code)}</code><br><small>${escapeHtml(r.area_type || 'ALL')} · ${escapeHtml(r.property_subtype || 'ALL')}</small></td>
+                <td>${escapeHtml(r.authority_citation || '')}<br><small>${escapeHtml(r.notes || '')}</small></td>
+                <td>${escapeHtml(levy)}<br><small>From ${escapeHtml(r.effective_from || '')}</small></td>
+                <td>${escapeHtml(r.verification_status)}</td>
+                <td>
+                  <div class="gov-action-group">
+                    <button class="approve-btn" type="button" data-rate-id="${r.id}" data-source="${escapeHtml(sourceDoc)}">Approve &amp; Publish</button>
+                    <button class="reject-btn" type="button" data-rate-id="${r.id}">Reject</button>
+                  </div>
+                </td>
+              </tr>`;
+            }).join('');
+
+            pendingRatesBody.querySelectorAll('.approve-btn').forEach((btn) => {
+              btn.addEventListener('click', () => approveRate(btn.dataset.rateId, btn.dataset.source, btn));
+            });
+            pendingRatesBody.querySelectorAll('.reject-btn').forEach((btn) => {
+              btn.addEventListener('click', () => rejectRate(btn.dataset.rateId, btn));
+            });
+          }
+        } else {
+          pendingRatesBody.innerHTML = '<tr><td colspan="6">Admin authentication required to view pending rates.</td></tr>';
+        }
+
+        if (auditRes.ok) {
+          const logs = await auditRes.json();
+          if (!logs.length) {
+            govAuditBody.innerHTML = '<tr><td colspan="6">No governance approvals logged yet.</td></tr>';
+          } else {
+            govAuditBody.innerHTML = logs.map((l) => {
+              const canRevert = (l.action === 'APPROVE_RATE' || l.action === 'BULK_APPROVE_RATE')
+                && l.target_id
+                && verifiedIdSet.has(l.target_id);
+              const undoCell = canRevert
+                ? `<button class="revert-btn" type="button" data-rate-id="${l.target_id}">Revert</button>`
+                : '—';
+              return `<tr>
+                <td>${escapeHtml((l.created_at || '').replace('T', ' ').slice(0, 19))}</td>
+                <td><code>${escapeHtml(l.action)}</code></td>
+                <td><code>${escapeHtml(l.instrument_code || '')}</code></td>
+                <td>${escapeHtml(l.reviewed_by)}</td>
+                <td>${escapeHtml(l.details || '')}</td>
+                <td>${undoCell}</td>
+              </tr>`;
+            }).join('');
+
+            govAuditBody.querySelectorAll('.revert-btn').forEach((btn) => {
+              btn.addEventListener('click', () => revertRate(btn.dataset.rateId, btn));
+            });
+          }
+        }
+
+        if (fbRes.ok) {
+          const fbs = await fbRes.json();
+          if (!fbs.length) {
+            govFeedbackBody.innerHTML = '<tr><td colspan="5">No officer feedback logged yet.</td></tr>';
+          } else {
+            govFeedbackBody.innerHTML = fbs.map((f) => {
+              const badge = f.rating === 'UP'
+                ? '<span class="fb-badge up">👍 Accurate</span>'
+                : '<span class="fb-badge down">👎 Flagged</span>';
+              const qShort = (f.query_text || '').length > 90 ? f.query_text.slice(0, 90) + '…' : (f.query_text || '');
+              return `<tr>
+                <td>${escapeHtml((f.created_at || '').replace('T', ' ').slice(0, 19))}</td>
+                <td>${badge}</td>
+                <td>${escapeHtml(f.username || 'guest')}<br><small>${escapeHtml(f.user_role || '')}</small></td>
+                <td>${escapeHtml(qShort)}</td>
+                <td>${escapeHtml(f.correction_note || '—')}</td>
+              </tr>`;
+            }).join('');
+          }
+        }
+      } catch (err) {
+        pendingRatesBody.innerHTML = '<tr><td colspan="6">Error loading governance data.</td></tr>';
+      }
+    }
+
+    async function approveRate(rateId, sourceDoc, btn) {
+      const user = getCurrentUser();
+      if (!user || user.role !== 'ADMIN') return;
+      btn.disabled = true;
+      btn.textContent = 'Approving...';
+      govMessage.classList.remove('error');
+      try {
+        const res = await fetch(`/api/admin/rates/${rateId}/approve`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            reviewed_by: user.username,
+            source_document: sourceDoc || 'IGRS Official Gazette Verification',
+            page_reference: 'Pilot Admin Governance Console',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          govMessage.textContent = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || 'Approval failed.');
+          govMessage.classList.add('error');
+          govMessage.classList.remove('hidden');
+          btn.disabled = false;
+          btn.textContent = 'Approve & Publish';
+          return;
+        }
+        await loadGovernanceData();
+        govMessage.textContent = `Rate #${rateId} approved and published as VERIFIED by ${user.username}.`;
+        govMessage.classList.remove('hidden');
+      } catch (_) {
+        govMessage.textContent = 'Network error while approving rate.';
+        govMessage.classList.add('error');
+        govMessage.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Approve & Publish';
+      }
+    }
+
+    async function rejectRate(rateId, btn) {
+      const user = getCurrentUser();
+      if (!user || user.role !== 'ADMIN') return;
+      if (!window.confirm(`Reject and discard draft rate #${rateId}?`)) return;
+      btn.disabled = true;
+      btn.textContent = 'Rejecting...';
+      govMessage.classList.remove('error');
+      try {
+        const res = await fetch(`/api/admin/rates/${rateId}/reject`, {
+          method: 'DELETE',
+          headers: getAuthHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          govMessage.textContent = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || 'Reject failed.');
+          govMessage.classList.add('error');
+          govMessage.classList.remove('hidden');
+          btn.disabled = false;
+          btn.textContent = 'Reject';
+          return;
+        }
+        await loadGovernanceData();
+        govMessage.textContent = `Draft rate #${rateId} (${data.instrument_code}) rejected and discarded by ${user.username}.`;
+        govMessage.classList.remove('hidden');
+      } catch (_) {
+        govMessage.textContent = 'Network error while rejecting draft rate.';
+        govMessage.classList.add('error');
+        govMessage.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Reject';
+      }
+    }
+
+    async function revertRate(rateId, btn) {
+      const user = getCurrentUser();
+      if (!user || user.role !== 'ADMIN') return;
+      if (!window.confirm(`Revert approved rate #${rateId} back to REVERTED and restore any prior superseded schedule?`)) return;
+      btn.disabled = true;
+      btn.textContent = 'Reverting...';
+      govMessage.classList.remove('error');
+      try {
+        const res = await fetch(`/api/admin/rates/${rateId}/revert`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ reason: 'Reverted from Governance Admin Console' }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          govMessage.textContent = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || 'Revert failed.');
+          govMessage.classList.add('error');
+          govMessage.classList.remove('hidden');
+          btn.disabled = false;
+          btn.textContent = 'Revert';
+          return;
+        }
+        await loadGovernanceData();
+        const restoredMsg = (data.restored_prior_ids && data.restored_prior_ids.length)
+          ? ` Restored prior rate ID(s): ${data.restored_prior_ids.join(', ')}.`
+          : '';
+        govMessage.textContent = `Rate #${rateId} (${data.instrument_code}) marked REVERTED.${restoredMsg}`;
+        govMessage.classList.remove('hidden');
+      } catch (_) {
+        govMessage.textContent = 'Network error while reverting rate.';
+        govMessage.classList.add('error');
+        govMessage.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Revert';
+      }
+    }
 
     let isBusy = false;
 
@@ -671,7 +1712,7 @@
       return row;
     }
 
-    function appendAssistantMessage(replyText) {
+    function appendAssistantMessage(replyText, userQuery = '') {
       const row = document.createElement('div');
       row.className = 'msg-row assistant';
       const body = document.createElement('div');
@@ -682,8 +1723,85 @@
       meta.textContent = nowTimeLabel();
       row.appendChild(body);
       row.appendChild(meta);
+
+      if (userQuery) {
+        const fbBar = document.createElement('div');
+        fbBar.className = 'feedback-bar';
+
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'feedback-btn';
+        upBtn.textContent = '👍 Accurate';
+
+        const downBtn = document.createElement('button');
+        downBtn.type = 'button';
+        downBtn.className = 'feedback-btn';
+        downBtn.textContent = '👎 Flag Issue';
+
+        const statusEl = document.createElement('span');
+        statusEl.className = 'feedback-status';
+
+        const noteWrap = document.createElement('div');
+        noteWrap.className = 'feedback-note-wrap hidden';
+        const noteInput = document.createElement('input');
+        noteInput.type = 'text';
+        noteInput.className = 'feedback-note-input';
+        noteInput.placeholder = 'Optional correction note (e.g., cite G.O. or expected calculation)...';
+        const noteSubmit = document.createElement('button');
+        noteSubmit.type = 'button';
+        noteSubmit.className = 'approve-btn';
+        noteSubmit.textContent = 'Submit Flag';
+        noteWrap.appendChild(noteInput);
+        noteWrap.appendChild(noteSubmit);
+
+        upBtn.addEventListener('click', () => {
+          noteWrap.classList.add('hidden');
+          submitFeedback(userQuery, replyText, 'UP', null, statusEl, upBtn, downBtn);
+        });
+
+        downBtn.addEventListener('click', () => {
+          noteWrap.classList.remove('hidden');
+          noteInput.focus();
+        });
+
+        noteSubmit.addEventListener('click', () => {
+          noteWrap.classList.add('hidden');
+          submitFeedback(userQuery, replyText, 'DOWN', noteInput.value.trim(), statusEl, upBtn, downBtn);
+        });
+
+        fbBar.appendChild(upBtn);
+        fbBar.appendChild(downBtn);
+        fbBar.appendChild(statusEl);
+        fbBar.appendChild(noteWrap);
+        row.appendChild(fbBar);
+      }
+
       chatColumn.appendChild(row);
       scrollToBottom();
+    }
+
+    const CHAT_SESSION_STORAGE_KEY = 'igrs_chat_session_id';
+
+    function generateSessionId() {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+      return 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+    }
+
+    function getChatSessionId() {
+      let sid = sessionStorage.getItem(CHAT_SESSION_STORAGE_KEY);
+      if (!sid) {
+        sid = generateSessionId();
+        sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, sid);
+      }
+      return sid;
+    }
+
+    function rotateChatSessionId() {
+      const sid = generateSessionId();
+      sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, sid);
+      return sid;
     }
 
     async function handleChatSubmit(event) {
@@ -703,15 +1821,19 @@
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, use_gemini: true }),
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            message: text,
+            use_gemini: true,
+            session_id: getChatSessionId(),
+          }),
         });
         const data = await res.json();
         loader.remove();
         if (!res.ok) {
           appendAssistantMessage(data.detail || 'Unable to process query.');
         } else {
-          appendAssistantMessage(data.reply || 'No response returned.');
+          appendAssistantMessage(data.reply || 'No response returned.', text);
         }
       } catch (err) {
         loader.remove();
@@ -738,12 +1860,118 @@
     chatForm.addEventListener('submit', handleChatSubmit);
 
     resetBtn.addEventListener('click', () => {
+      const oldSessionId = getChatSessionId();
+      rotateChatSessionId();
+      fetch('/api/chat/reset', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ session_id: oldSessionId }),
+      }).catch(() => {});
       chatColumn.innerHTML = '';
       chatColumn.appendChild(emptyState);
       chatInput.value = '';
       chatInput.style.height = 'auto';
       chatInput.focus();
     });
+
+    tabChatBtn.addEventListener('click', () => switchTab('chat'));
+    tabGovBtn.addEventListener('click', () => switchTab('governance'));
+
+    draftRateForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      drSubmitBtn.disabled = true;
+      drSubmitBtn.textContent = 'Saving...';
+      govMessage.classList.remove('error');
+      try {
+        const payload = {
+          instrument_code: document.getElementById('drInstrument').value.trim().toUpperCase(),
+          article_ref: document.getElementById('drArticle').value.trim(),
+          area_type: document.getElementById('drArea').value,
+          property_subtype: document.getElementById('drSubtype').value.trim().toUpperCase() || 'ALL',
+          calc_basis: document.getElementById('drBasis').value,
+          stamp_duty_type: document.getElementById('drSdType').value,
+          stamp_duty_value: Number(document.getElementById('drSdVal').value),
+          transfer_duty_value: Number(document.getElementById('drTdVal').value || 0),
+          reg_fee_type: document.getElementById('drRfType').value,
+          reg_fee_value: Number(document.getElementById('drRfVal').value),
+          effective_from: drEffectiveFrom.value,
+          gov_order_ref: document.getElementById('drGoRef').value.trim(),
+          source_citation: document.getElementById('drCitation').value.trim(),
+          notes: document.getElementById('drNotes').value.trim() || null,
+        };
+        const res = await fetch('/api/admin/rates', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          govMessage.textContent = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || 'Unable to save draft rate.');
+          govMessage.classList.add('error');
+          govMessage.classList.remove('hidden');
+          return;
+        }
+        draftRateForm.reset();
+        drEffectiveFrom.value = new Date().toISOString().slice(0, 10);
+        draftRateDetails.open = false;
+        await loadGovernanceData();
+        govMessage.textContent = `Draft Rate #${data.rate_id} (${data.instrument_code}) created as PENDING_REVIEW. Verify & approve below when ready.`;
+        govMessage.classList.remove('hidden');
+      } catch (_) {
+        govMessage.textContent = 'Network error while saving draft rate.';
+        govMessage.classList.add('error');
+        govMessage.classList.remove('hidden');
+      } finally {
+        drSubmitBtn.disabled = false;
+        drSubmitBtn.textContent = 'Save Draft as Pending Review';
+      }
+    });
+
+    loginBtn.addEventListener('click', () => {
+      loginError.classList.add('hidden');
+      loginForm.reset();
+      loginModal.classList.remove('hidden');
+      loginUsername.focus();
+    });
+
+    loginCancelBtn.addEventListener('click', () => {
+      loginModal.classList.add('hidden');
+    });
+
+    logoutBtn.addEventListener('click', () => {
+      clearAuth();
+    });
+
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      loginError.classList.add('hidden');
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: loginUsername.value.trim(),
+            password: loginPassword.value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          loginError.textContent = data.detail || 'Invalid credentials.';
+          loginError.classList.remove('hidden');
+          return;
+        }
+        sessionStorage.setItem(AUTH_TOKEN_KEY, data.access_token);
+        sessionStorage.setItem(AUTH_USER_KEY, data.username);
+        sessionStorage.setItem(AUTH_ROLE_KEY, data.role);
+        loginModal.classList.add('hidden');
+        syncAuthUI();
+      } catch (_) {
+        loginError.textContent = 'Connection error while signing in.';
+        loginError.classList.remove('hidden');
+      }
+    });
+
+    verifyStoredSession();
   </script>
 </body>
 

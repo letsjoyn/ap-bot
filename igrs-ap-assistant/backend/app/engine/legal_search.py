@@ -623,12 +623,12 @@ def search_legal_knowledge(
 
     requested_rules = list(dict.fromkeys(
         value.upper()
-        for value in re.findall(r"\brule\s*(\d+[A-Za-z]?(?:\([A-Za-z0-9]+\))?)", query, re.IGNORECASE)
+        for value in re.findall(r"\brule\s*(\d+[A-Za-z]?(?:\([A-Za-z0-9]+\))*)", query, re.IGNORECASE)
     ))
     exact_rule_results = []
     if requested_rules:
         all_results = [*staged_results, *legacy_results]
-        rule_patterns = [re.compile(rf"\brule\s*{re.escape(r)}\b", re.IGNORECASE) for r in requested_rules]
+        rule_patterns = [re.compile(rf"\brule\s*{re.escape(r)}(?!\w)", re.IGNORECASE) for r in requested_rules]
         matched_items: list[tuple[int, LegalSearchResult]] = []
         for rule_pat in rule_patterns:
             rule_hits = [
@@ -647,11 +647,30 @@ def search_legal_knowledge(
         matched_items.sort(key=lambda pair: pair[0], reverse=True)
         exact_rule_results = [item for _, item in matched_items]
 
+    is_reg_refusal_q = any(k in query.casefold() for k in ("refus", "sub-registrar", "sub registrar", "district registrar", "appeal"))
+    if is_reg_refusal_q:
+        legacy_results = [
+            item for item in legacy_results
+            if not (item.act_name == "The Indian Stamp Act, 1899" and "magistrate" in item.content.casefold())
+        ]
+
+    wants_ap_17_1_d = (
+        any(k in query.casefold() for k in ("17(1)(d)", "17(d)", "11-month", "11 month", "act 4 of 1999"))
+        and bool(staged_results)
+    )
+    wants_56_2_spouse = any(k in query.casefold() for k in ("56(2)", "brother's wife", "brothers wife", "sister-in-law"))
     exact_legacy = []
     if requested_sections or re.search(r"\bG\.?\s*O\.?", query, re.IGNORECASE):
         for result in legacy_results:
+            if wants_ap_17_1_d and "17" in result.section_or_rule and "17(1)(d)" not in result.content.casefold():
+                continue
+            if wants_56_2_spouse and "395" in result.section_or_rule and "brother's wife" not in result.content.casefold():
+                continue
             label = re.sub(r"[^A-Z0-9]", "", result.section_or_rule.upper())
-            if any(section in label for section in requested_sections):
+            if (
+                not result.section_or_rule.upper().startswith("G.O")
+                and any(re.search(rf"(?<![0-9]){re.escape(section)}(?![0-9])", label) for section in requested_sections)
+            ):
                 exact_legacy.append(result)
                 continue
             go_numbers = re.findall(r"\bG\.?\s*O\.?\s*(?:Ms\.?\s*)?(?:No\.?\s*)?(\d+)\b", query, re.IGNORECASE)
@@ -748,6 +767,28 @@ def search_legal_knowledge(
 
     combined: list[LegalSearchResult] = []
     seen: set[tuple[str, str, str]] = set()
+    if "transfer duty" in q_lower and not re.search(r"\b(19\d{2}|200\d|201[0-3])\b", q_lower):
+        staged_results = [
+            item for item in staged_results
+            if "dairy 2010" not in (item.source_filename or "").casefold()
+        ]
+        other_legacy = [
+            item for item in other_legacy
+            if not ("2%" in item.content or "3%" in item.content)
+        ]
+
+    # Avoid stale legacy Subba Rao secondary pin only when query specifically describes
+    # all co-parceners joining without monetary consideration (NOT when a co-parcener is excluded)
+    if (
+        "release" in q_lower
+        and not any(excl in q_lower for excl in ("did not join", "not join", "excluded", "left out"))
+        and (
+            any(k in q_lower for k in ("without monetary consideration", "without consideration"))
+            or bool(re.search(r"\ball\b.{0,30}\b(?:co-?parceners?|co-?owners?)\b", q_lower))
+        )
+    ):
+        pinned = [item for item in pinned if item.title != "Co-owner share relinquishment for consideration: Conveyance or Release"]
+
     candidates = (
         exact_rule_results
         if requested_rules

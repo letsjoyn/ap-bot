@@ -1,0 +1,397 @@
+"""
+Regression tests for final hardening pass (Parts 1 & 2):
+1. Live SQL-driven Marriage fees & Gift/GPA/Family Settlement clarifications (zero hardcoded fee tables).
+2. Clean ANSWER_PROMPT without cheat-sheet prompt stuffing + full Stage 7 RAG recall.
+3. Gemini + Stage 7 RAG routing for legal prose queries (including reverse polarity) instead of static bypasses.
+4. Multi-turn session slot carryover + POST /api/chat/reset clearing state.
+5. Exchange Deed (Art. 27, max value) and Release/Closure of DOTD (05_05 / 05_04 vs 02_08).
+6. Registration Act RAG gaps: Sec. 17(1)(d) AP Act 4 of 1999 (11-month lease) & Sec. 72 Refusal Appeal (30 days).
+7. Current Transfer Duty grounding (1.5% / 0.5%, zero Dairy 2010 2%-3% leak), woman buyer note, & Art. 46 co-parceners Release.
+"""
+from decimal import Decimal
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.core.config import SEEDS_DIR
+from backend.app.db.models import DutyRate, UserCharge, create_tables
+from backend.app.db.seed import seed_all
+from backend.app.engine.chatbot_orchestrator import process_chat_message
+from backend.app.engine.legal_search import search_legal_knowledge
+from backend.app.engine.session_context import clear_session_slots
+from backend.app.main import app
+
+
+@pytest.fixture(scope="module")
+def session():
+    test_engine = create_engine("sqlite:///:memory:")
+    create_tables(test_engine)
+    TestingSession = sessionmaker(bind=test_engine)
+    sess = TestingSession()
+    seed_all(sess, SEEDS_DIR)
+    yield sess
+    sess.close()
+
+
+@pytest.fixture
+def isolated_session():
+    test_engine = create_engine("sqlite:///:memory:")
+    create_tables(test_engine)
+    TestingSession = sessionmaker(bind=test_engine)
+    sess = TestingSession()
+    seed_all(sess, SEEDS_DIR)
+    yield sess
+    sess.close()
+
+
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:
+        yield c
+
+
+# ---------------------------------------------------------------------------
+# Part 1, Item 1: Live SQL-driven Marriage fees & clarifications
+# ---------------------------------------------------------------------------
+
+def test_marriage_fees_and_family_comparison_driven_by_live_sql(isolated_session):
+    row = (
+        isolated_session.query(UserCharge)
+        .filter(UserCharge.service_code == "MARRIAGE_REGISTRATION")
+        .first()
+    )
+    assert row is not None
+    row.charge_amount = Decimal("750")
+    isolated_session.commit()
+
+    marriage = process_chat_message(
+        isolated_session,
+        "new hindu marriage reg fee, holiday fee and outside office fee?",
+    )
+    assert marriage.intent in ("RATE_LOOKUP", "USER_CHARGES")
+    assert "750" in marriage.reply
+    assert "5,000" in marriage.reply
+
+    gift_gp = (
+        isolated_session.query(DutyRate)
+        .filter(DutyRate.instrument_code == "03_06", DutyRate.verification_status == "VERIFIED")
+        .first()
+    )
+    assert gift_gp is not None
+    gift_gp.stamp_duty_value = Decimal("1.25")
+    isolated_session.commit()
+
+    fam = process_chat_message(
+        isolated_session,
+        "when i have to give this land to my mother then? how much",
+    )
+    assert fam.intent == "LEGAL_QUERY"
+    assert "1.25%" in fam.reply
+
+
+# ---------------------------------------------------------------------------
+# Part 1, Item 2: ANSWER_PROMPT free of cheat-sheet facts + RAG recall
+# ---------------------------------------------------------------------------
+
+def test_answer_prompt_has_no_cheat_sheet_facts_and_rag_retrieves_them():
+    from backend.app.engine.gemini_agent import ANSWER_PROMPT
+
+    for forbidden in (
+        "S2/24212/2000",
+        "S1/24755/71",
+        "brother's wife",
+        "G.O.Ms.No. 581",
+        "04_01",
+    ):
+        assert forbidden not in ANSWER_PROMPT
+
+    res_56 = search_legal_knowledge(
+        "Is brother's wife / sister-in-law eligible for concessional gift under G.O.Ms.No. 395 or Section 56(2)?"
+    )
+    assert res_56
+    combined_56 = " ".join(f"{r.section_or_rule} {r.content}".lower() for r in res_56)
+    assert "spouse of the person referred to in clauses (ii) to (vi)" in combined_56 and "vii" in combined_56
+
+    res_fam = search_legal_knowledge(
+        "step-mother great-grandchildren Article 49-A family definition exclusions S2/24212/2000 S1/24755/71"
+    )
+    assert res_fam
+    combined_fam = " ".join(f"{r.section_or_rule} {r.content} {r.authority_citation}" for r in res_fam)
+    assert "S2/24212/2000" in combined_fam and "S1/24755/71" in combined_fam
+
+    res_dagpa = search_legal_knowledge("G.O.Ms.No. 581 DAGPA adjustable stamp duty 5% 4%")
+    assert res_dagpa
+    assert "581" in res_dagpa[0].section_or_rule or "581" in res_dagpa[0].content
+
+
+# ---------------------------------------------------------------------------
+# Part 1, Item 3: Gemini routes legal prose through Stage 7 RAG + _synthesize
+# ---------------------------------------------------------------------------
+
+def test_gemini_routes_legal_prose_and_reverse_polarity_through_stage7_rag(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+
+    synth_evidences = []
+
+    def fake_synth(client, model, msg, plan, evidence):
+        synth_evidences.append((msg, evidence))
+        if "mutually" in msg.lower():
+            return "Both parties may execute a mutual cancellation deed under Rule 26(i)(k) with consent of both executant and claimant."
+        return "Unilateral cancellation by seller alone is prohibited under Rule 26(i)(k) and RC.No.General/Can/18492/2009."
+
+    monkeypatch.setattr(agent, "_synthesize", fake_synth)
+
+    unilateral = run_gemini_chat(
+        session,
+        "Can the seller unilaterally cancel a registered sale deed without the buyer under Rule 26(i)(k)?",
+    )
+    assert unilateral.intent == "LEGAL_QUERY"
+    assert "Rule 26(i)(k)" in str(synth_evidences[-1][1].get("legal_sources"))
+    assert "Unilateral" in unilateral.reply
+
+    mutual = run_gemini_chat(
+        session,
+        "Can both the seller and buyer mutually cancel a registered sale deed jointly?",
+    )
+    assert mutual.intent == "LEGAL_QUERY"
+    sources_str = str(synth_evidences[-1][1].get("legal_sources"))
+    assert "Rule 26(i)(k)" in sources_str
+    assert "mutually" in mutual.reply.lower() or "both" in mutual.reply.lower()
+
+    rectif = run_gemini_chat(
+        session,
+        "Party wants rectification deed changing survey number and boundaries of old sale deed — fresh stamp duty?",
+    )
+    assert rectif.intent == "LEGAL_QUERY"
+    assert len(synth_evidences) == 3
+    assert synth_evidences[-1][1].get("legal_sources")
+
+
+# ---------------------------------------------------------------------------
+# Part 2, Item 4: Multi-turn session slot carryover & Reset Chat
+# ---------------------------------------------------------------------------
+
+def test_multiturn_slot_carryover_and_api_reset(client):
+    sid = "torture-carryover-session"
+    clear_session_slots(sid)
+
+    r1 = client.post(
+        "/api/chat",
+        json={
+            "message": "Calculate stamp duty for a 50L flat sale deed in Vijayawada Corporation",
+            "use_gemini": False,
+            "session_id": sid,
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["intent"] == "CALCULATION_OK"
+    assert d1["card_slip"]["instrument_code"] == "01_01"
+    assert Decimal(str(d1["card_slip"]["user_charge"])) == Decimal("500")
+    total1 = Decimal(str(d1["card_slip"]["total_payable"]))
+
+    r2 = client.post(
+        "/api/chat",
+        json={
+            "message": "what if it has 22 pages?",
+            "use_gemini": False,
+            "session_id": sid,
+        },
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["intent"] == "CALCULATION_OK"
+    assert d2["card_slip"]["instrument_code"] == "01_01"
+    assert Decimal(str(d2["card_slip"]["user_charge"])) == Decimal("620")
+    assert Decimal(str(d2["card_slip"]["total_payable"])) == total1 + Decimal("120")
+
+    r3 = client.post(
+        "/api/chat",
+        json={
+            "message": "and what if it was executed on 10 june 2008 instead?",
+            "use_gemini": False,
+            "session_id": sid,
+        },
+    )
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3.get("intent") or True
+    assert d3["intent"] == "CALCULATION_OK"
+    assert d3["card_slip"]["instrument_code"] == "01_01"
+    assert d3["card_slip"]["execution_date"] == "2008-06-10"
+    assert "22 sheets" in d3["reply"]
+    # 2008 temporal UC rate carries 22 sheets cleanly (₹155 in 2008 schedule vs ₹620 in 2023+ schedule)
+    assert Decimal(str(d3["card_slip"]["user_charge"])) == Decimal("155")
+
+    reset_res = client.post("/api/chat/reset", json={"session_id": sid})
+    assert reset_res.status_code == 200
+    assert reset_res.json()["status"] == "reset"
+
+    r4 = client.post(
+        "/api/chat",
+        json={
+            "message": "what if it has 22 pages?",
+            "use_gemini": False,
+            "session_id": sid,
+        },
+    )
+    assert r4.status_code == 200
+    d4 = r4.json()
+    assert d4.get("card_slip") is None or d4["card_slip"]["instrument_code"] != "01_01"
+
+
+# ---------------------------------------------------------------------------
+# Part 2, Item 5: Exchange Deed (Art. 27 max) & DOTD Release (05_05/05_04 vs 02_08)
+# ---------------------------------------------------------------------------
+
+def test_exchange_deed_uses_highest_value_and_dotd_release_avoids_02_08(session, monkeypatch):
+    ex = process_chat_message(
+        session,
+        "Calculate stamp duty and fees for exchange deed between two plots worth 45 lakhs and 62 lakhs in Vijayawada Corporation",
+    )
+    assert ex.intent == "CALCULATION_OK"
+    assert ex.card_slip["instrument_code"] == "06_01"
+    assert Decimal(str(ex.card_slip["chargeable_value"])) == Decimal("6200000")
+    assert "Article 27" in ex.reply
+
+    dotd_terse = process_chat_message(
+        session,
+        "loan closed, release of deposit of title deeds",
+    )
+    assert dotd_terse.intent == "CALCULATION_OK"
+    assert dotd_terse.card_slip["instrument_code"] == "05_05"
+    assert Decimal(str(dotd_terse.card_slip["total_payable"])) == Decimal("1501")
+
+    dotd_rel = process_chat_message(
+        session,
+        "My home loan is closed. What are the charges for release of deposit of title deeds (MODT discharge)?",
+    )
+    assert dotd_rel.intent == "CALCULATION_OK"
+    assert dotd_rel.card_slip["instrument_code"] == "05_05"
+    assert Decimal(str(dotd_rel.card_slip["total_payable"])) == Decimal("1501")
+
+    reconvey = process_chat_message(
+        session,
+        "Bank executed reconveyance of mortgaged property after loan repayment — charges?",
+    )
+    assert reconvey.intent == "CALCULATION_OK"
+    assert reconvey.card_slip["instrument_code"] == "05_04"
+    assert Decimal(str(reconvey.card_slip["total_payable"])) == Decimal("1050")
+
+    # Verify Gemini normalizer also routes both correctly without hitting 02_08
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    g_ex = run_gemini_chat(
+        session,
+        "Exchange deed of plots worth 45 lakhs and 62 lakhs in Vijayawada",
+    )
+    assert g_ex.intent == "CALCULATION_OK"
+    assert g_ex.card_slip["instrument_code"] == "06_01"
+    assert Decimal(str(g_ex.card_slip["chargeable_value"])) == Decimal("6200000")
+    assert "Article 27" in g_ex.reply
+
+    g_dotd = run_gemini_chat(
+        session,
+        "Loan closed, how much for cancellation / release of DOTD?",
+    )
+    assert g_dotd.intent == "CALCULATION_OK"
+    assert g_dotd.card_slip["instrument_code"] == "05_05"
+    assert Decimal(str(g_dotd.card_slip["total_payable"])) == Decimal("1501")
+
+
+# ---------------------------------------------------------------------------
+# Part 2, Item 6: Registration Act RAG Gaps (Sec 17(1)(d) & Sec 72 Appeal)
+# ---------------------------------------------------------------------------
+
+def test_sec_17_1_d_ap_11_month_lease_and_sec_72_refusal_appeal(session):
+    q17 = "Is an 11-month residential lease compulsorily registrable in AP under section 17(1)(d)?"
+    rag17 = search_legal_knowledge(q17)
+    assert rag17
+    assert "17(1)(d)" in rag17[0].section_or_rule
+    assert "4 of 1999" in rag17[0].content or "irrespective of" in rag17[0].content.lower()
+
+    chat17 = process_chat_message(session, q17)
+    assert chat17.intent == "LEGAL_QUERY"
+    assert "compulsorily registrable" in chat17.reply.lower()
+    assert "4 of 1999" in chat17.reply
+
+    q72 = "Sub-registrar refused my document under section 71. How many days do I have to appeal to the District Registrar?"
+    rag72 = search_legal_knowledge(q72)
+    assert rag72
+    assert "71-72-73" in rag72[0].section_or_rule
+    assert "thirty days" in rag72[0].content.lower() or "30 days" in rag72[0].content.lower()
+
+    chat72 = process_chat_message(session, q72)
+    assert chat72.intent == "LEGAL_QUERY"
+    assert "30 days" in chat72.reply
+    assert "Section 72" in chat72.reply and "Section 73" in chat72.reply
+    assert "Matching circular not found" not in chat72.reply
+
+
+# ---------------------------------------------------------------------------
+# Part 2, Item 7: TD Abolition (No 2%-3% Leak), Women Buyer Note, Art. 46 Release
+# ---------------------------------------------------------------------------
+
+def test_td_grounding_woman_buyer_note_and_all_coparceners_release(session, monkeypatch):
+    q_td = "Did AP abolish transfer duty in March 2026?"
+    rag_td = search_legal_knowledge(q_td)
+    for r in rag_td:
+        assert "dairy 2010" not in (r.source_filename or "").lower()
+        assert "2%–3%" not in r.content and "2%-3%" not in r.content and "2% to 3%" not in r.content
+
+    chat_td = process_chat_message(session, q_td)
+    assert chat_td.intent == "LEGAL_QUERY"
+    assert "1.5%" in chat_td.reply
+    assert "0.5%" in chat_td.reply
+    assert "2%–3%" not in chat_td.reply and "2%-3%" not in chat_td.reply
+
+    q_woman = "Woman buying a 50L house in Vijayawada Corporation — any stamp duty discount for female buyer?"
+    chat_woman = process_chat_message(session, q_woman)
+    assert chat_woman.intent == "CALCULATION_OK"
+    assert chat_woman.card_slip["instrument_code"] == "01_01"
+    assert "Andhra Pradesh offers no gender-based stamp duty concession for women buyers" in chat_woman.reply
+    note_idx = chat_woman.reply.index("Andhra Pradesh offers no gender-based stamp duty concession for women buyers")
+    table_idx = chat_woman.reply.index("| Fee Head |")
+    assert note_idx < table_idx
+
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    g_woman = run_gemini_chat(session, q_woman)
+    assert g_woman.intent == "CALCULATION_OK"
+    assert g_woman.card_slip["instrument_code"] == "01_01"
+    assert "Andhra Pradesh offers no gender-based stamp duty concession for women buyers" in g_woman.reply
+
+    q_rel = (
+        "A release deed is executed by all co-parceners joining without monetary consideration. "
+        "Is it a valid Release Deed under Article 46 or a Conveyance per K.V. Subba Rao?"
+    )
+    rag_rel = search_legal_knowledge(q_rel)
+    assert rag_rel
+    assert "ART-46" in rag_rel[0].section_or_rule.upper()
+
+    chat_rel = process_chat_message(session, q_rel)
+    assert chat_rel.intent == "LEGAL_QUERY"
+    assert "Article 46" in chat_rel.reply
+    assert "Subba Rao" in chat_rel.reply
+    assert "without monetary consideration" in chat_rel.reply.lower()
+
+
+def test_frontend_wires_chat_session_id_and_reset_endpoint(client):
+    html = client.get("/").text
+    assert "/api/chat/reset" in html
+    assert "igrs_chat_session_id" in html

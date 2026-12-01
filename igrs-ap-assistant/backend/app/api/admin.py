@@ -13,26 +13,22 @@ import hmac
 import json
 from typing import Any, Dict, List, Literal, Optional, cast
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import CardCheckSlipRecord, DutyRate, ProhibitedProperty
+from backend.app.db.models import AdminAuditLog, CardCheckSlipRecord, DutyRate, PilotFeedback, ProhibitedProperty
 from backend.app.api.calculator import get_session
+from backend.app.core.auth import AuthUser, require_admin_user
 from backend.app.core.config import ADMIN_API_TOKEN, APP_ENV, IS_PRODUCTION
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
-def require_admin_token(x_admin_token: Optional[str] = Header(default=None)) -> None:
-    """Require a configured token outside local-only development."""
-    if not ADMIN_API_TOKEN:
-        if IS_PRODUCTION:
-            raise HTTPException(status_code=503, detail="Admin API is disabled: ADMIN_API_TOKEN is not configured")
-        return
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, ADMIN_API_TOKEN):
-        raise HTTPException(status_code=401, detail="Invalid or missing admin token")
+def require_admin_token(user: AuthUser = Depends(require_admin_user)) -> AuthUser:
+    """Require ADMIN role via Bearer JWT or configured x-admin-token."""
+    return user
 
 
 class NewRateRequest(BaseModel):
@@ -42,12 +38,12 @@ class NewRateRequest(BaseModel):
     property_subtype: str = "ALL"
     calc_basis: str = "MAX_MV_CONSID"
     stamp_duty_type: str = "PERCENT"
-    stamp_duty_value: Decimal = Field(..., ge=0, le=15)
+    stamp_duty_value: Decimal = Field(..., ge=0, le=1000000)
     stamp_duty_min: Optional[Decimal] = None
     stamp_duty_max: Optional[Decimal] = None
     transfer_duty_value: Optional[Decimal] = Field(default=Decimal("0.0"), ge=0, le=10)
     reg_fee_type: str = "PERCENT"
-    reg_fee_value: Decimal = Field(..., ge=0, le=10)
+    reg_fee_value: Decimal = Field(..., ge=0, le=1000000)
     reg_fee_min: Optional[Decimal] = None
     reg_fee_max: Optional[Decimal] = None
     effective_from: date
@@ -55,6 +51,14 @@ class NewRateRequest(BaseModel):
     gov_order_ref: str
     source_citation: str = Field(..., min_length=4)
     notes: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_rate_caps(self):
+        if self.stamp_duty_type == "PERCENT" and self.stamp_duty_value > Decimal("15"):
+            raise ValueError("Percentage stamp_duty_value cannot exceed 15%")
+        if self.reg_fee_type == "PERCENT" and self.reg_fee_value > Decimal("10"):
+            raise ValueError("Percentage reg_fee_value cannot exceed 10%")
+        return self
 
 
 class RateApprovalRequest(BaseModel):
@@ -99,7 +103,7 @@ class NewProhibitedRequest(BaseModel):
 def admin_add_rate(
     req: NewRateRequest,
     session: Session = Depends(get_session),
-    _: None = Depends(require_admin_token),
+    current_user: AuthUser = Depends(require_admin_token),
 ):
     """
     Publish a new Government Order rate schedule.
@@ -109,29 +113,38 @@ def admin_add_rate(
     if req.effective_to is not None and req.effective_from > req.effective_to:
         raise HTTPException(status_code=400, detail="effective_from cannot be after effective_to")
 
-
+    combined_notes = f"{req.gov_order_ref}" + (f" · {req.notes}" if req.notes else "")
     new_rate = DutyRate(
-        instrument_code=req.instrument_code,
-        article_ref=req.article_ref,
-        area_type=req.area_type,
-        property_subtype=req.property_subtype,
-        calc_basis=req.calc_basis,
-        stamp_duty_type=req.stamp_duty_type,
+        instrument_code=req.instrument_code.strip().upper(),
+        article_ref=req.article_ref.strip(),
+        area_type=req.area_type.strip().upper(),
+        property_subtype=req.property_subtype.strip().upper(),
+        calc_basis=req.calc_basis.strip().upper(),
+        stamp_duty_type=req.stamp_duty_type.strip().upper(),
         stamp_duty_value=req.stamp_duty_value,
         stamp_duty_min=req.stamp_duty_min,
         stamp_duty_max=req.stamp_duty_max,
         transfer_duty_pct=req.transfer_duty_value or Decimal("0"),
-        reg_fee_type=req.reg_fee_type,
+        reg_fee_type=req.reg_fee_type.strip().upper(),
         reg_fee_value=req.reg_fee_value,
         reg_fee_min=req.reg_fee_min,
         reg_fee_max=req.reg_fee_max,
         effective_from=req.effective_from,
         effective_to=req.effective_to,
-        authority_citation=req.source_citation,
+        authority_citation=req.source_citation.strip(),
         verification_status="PENDING_REVIEW",
-        notes=req.notes,
+        notes=combined_notes,
     )
     session.add(new_rate)
+    session.flush()
+    session.add(AdminAuditLog(
+        action="CREATE_DRAFT_RATE",
+        target_type="DutyRate",
+        target_id=new_rate.id,
+        instrument_code=new_rate.instrument_code,
+        reviewed_by=current_user.username,
+        details=f"order={req.gov_order_ref}; effective_from={req.effective_from}",
+    ))
     session.commit()
     session.refresh(new_rate)
 
@@ -186,6 +199,14 @@ def admin_approve_rate(
     rate.notes = (rate.notes or "") + (
         f" [Reviewed by {req.reviewed_by}; source {req.source_document}, page/reference {req.page_reference}]"
     )
+    session.add(AdminAuditLog(
+        action="APPROVE_RATE",
+        target_type="DutyRate",
+        target_id=rate.id,
+        instrument_code=rate.instrument_code,
+        reviewed_by=req.reviewed_by,
+        details=f"source={req.source_document}; page={req.page_reference}; sunsetting={len(active)}",
+    ))
     session.commit()
     return {
         "status": "APPROVED",
@@ -194,6 +215,116 @@ def admin_approve_rate(
         "source_document": req.source_document,
         "page_reference": req.page_reference,
         "sunsetting_count": len(active),
+    }
+
+
+class RateRevertRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.delete("/rates/{rate_id}/reject")
+def admin_reject_draft_rate(
+    rate_id: int,
+    reason: Optional[str] = Query(default=None),
+    session: Session = Depends(get_session),
+    current_user: AuthUser = Depends(require_admin_token),
+):
+    """Reject and discard a PENDING_REVIEW draft rate (returns 400 if already VERIFIED)."""
+    rate = session.query(DutyRate).filter(DutyRate.id == rate_id).one_or_none()
+    if rate is None:
+        raise HTTPException(status_code=404, detail="Rate draft not found")
+    if rate.verification_status == "VERIFIED":
+        raise HTTPException(status_code=400, detail="Cannot reject an already VERIFIED rate; use revert instead.")
+    if rate.verification_status != "PENDING_REVIEW":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only PENDING_REVIEW draft rates can be rejected (current status: {rate.verification_status}).",
+        )
+
+    instrument_code = rate.instrument_code
+    citation = rate.authority_citation
+    effective_from = str(rate.effective_from)
+    session.delete(rate)
+    session.add(AdminAuditLog(
+        action="REJECT_DRAFT_RATE",
+        target_type="DutyRate",
+        target_id=rate_id,
+        instrument_code=instrument_code,
+        reviewed_by=current_user.username,
+        details=f"citation={citation}; effective_from={effective_from}" + (f"; reason={reason}" if reason else ""),
+    ))
+    session.commit()
+    return {
+        "status": "REJECTED",
+        "rate_id": rate_id,
+        "instrument_code": instrument_code,
+        "reviewed_by": current_user.username,
+    }
+
+
+@router.post("/rates/{rate_id}/revert")
+def admin_revert_verified_rate(
+    rate_id: int,
+    req: Optional[RateRevertRequest] = Body(default=None),
+    session: Session = Depends(get_session),
+    current_user: AuthUser = Depends(require_admin_token),
+):
+    """
+    Safely revert a mistaken VERIFIED rate by marking it REVERTED and restoring
+    effective_to = NULL on any prior VERIFIED row whose effective_to equals (reverted.effective_from - 1 day).
+    """
+    rate = session.query(DutyRate).filter(DutyRate.id == rate_id).one_or_none()
+    if rate is None:
+        raise HTTPException(status_code=404, detail="Rate not found")
+    if rate.verification_status != "VERIFIED":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only VERIFIED rates can be reverted (current status: {rate.verification_status}).",
+        )
+
+    reason = (req.reason or "").strip() if req and req.reason else ""
+    prior_end = rate.effective_from - timedelta(days=1)
+    priors = session.query(DutyRate).filter(
+        DutyRate.id != rate.id,
+        DutyRate.instrument_code == rate.instrument_code,
+        DutyRate.area_type == rate.area_type,
+        DutyRate.property_subtype == rate.property_subtype,
+        DutyRate.verification_status == "VERIFIED",
+        DutyRate.effective_to == prior_end,
+    ).all()
+
+    restored_ids: list[int] = []
+    for prior in priors:
+        prior.effective_to = None
+        prior.notes = (prior.notes or "") + (
+            f" [Restored effective_to=NULL after revert of rate {rate.id} by {current_user.username} on {date.today().isoformat()}]"
+        )
+        restored_ids.append(prior.id)
+
+    rate.verification_status = "REVERTED"
+    rate.notes = (rate.notes or "") + (
+        f" [Reverted by {current_user.username} on {date.today().isoformat()}"
+        + (f"; reason={reason}" if reason else "")
+        + "]"
+    )
+    session.add(AdminAuditLog(
+        action="REVERT_RATE",
+        target_type="DutyRate",
+        target_id=rate.id,
+        instrument_code=rate.instrument_code,
+        reviewed_by=current_user.username,
+        details=(
+            f"restored_prior_ids={restored_ids}; prior_end={prior_end}"
+            + (f"; reason={reason}" if reason else "")
+        ),
+    ))
+    session.commit()
+    return {
+        "status": "REVERTED",
+        "rate_id": rate.id,
+        "instrument_code": rate.instrument_code,
+        "restored_prior_ids": restored_ids,
+        "reviewed_by": current_user.username,
     }
 
 
@@ -274,12 +405,14 @@ def _bulk_preview_rate(rate_id: int, rate: DutyRate) -> dict[str, Any]:
     }
 
 
-def _require_bulk_admin_token(x_admin_token: Optional[str] = Header(default=None)) -> None:
-    """Bulk approvals always require an explicitly configured admin token."""
+def _require_bulk_admin_token(
+    authorization: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> AuthUser:
+    """Bulk approvals always require ADMIN_API_TOKEN configured and ADMIN authentication."""
     if not ADMIN_API_TOKEN:
         raise HTTPException(status_code=503, detail="Bulk approval is disabled until ADMIN_API_TOKEN is configured")
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, ADMIN_API_TOKEN):
-        raise HTTPException(status_code=401, detail="Invalid or missing admin token")
+    return require_admin_user(authorization=authorization, x_admin_token=x_admin_token)
 
 
 @router.post("/rates/bulk-approval-preview")
@@ -380,6 +513,14 @@ def admin_bulk_approve_rates(
             f"source {item.source_document}, page/reference {item.page_reference}; "
             f"reviewed fingerprint {item.reviewed_fingerprint}]"
         )
+        session.add(AdminAuditLog(
+            action="BULK_APPROVE_RATE",
+            target_type="DutyRate",
+            target_id=rate.id,
+            instrument_code=rate.instrument_code,
+            reviewed_by=req.reviewed_by,
+            details=f"source={item.source_document}; page={item.page_reference}",
+        ))
     session.commit()
     return {
         "status": "APPROVED",
@@ -395,8 +536,9 @@ def admin_bulk_approve_rates(
 def admin_list_rates(
     instrument_code: Optional[str] = None,
     area_type: Optional[str] = None,
+    verification_status: Optional[str] = None,
     session: Session = Depends(get_session),
-    _: None = Depends(require_admin_token),
+    _: AuthUser = Depends(require_admin_token),
 ):
     """Query temporal rate schedules."""
     q = session.query(DutyRate)
@@ -404,21 +546,75 @@ def admin_list_rates(
         q = q.filter(DutyRate.instrument_code == instrument_code)
     if area_type:
         q = q.filter(DutyRate.area_type == area_type)
+    if verification_status:
+        q = q.filter(DutyRate.verification_status == verification_status)
     rates = q.order_by(DutyRate.instrument_code, DutyRate.effective_from.desc()).all()
     return [
         {
             "id": r.id,
             "instrument_code": r.instrument_code,
+            "article_ref": r.article_ref,
             "area_type": r.area_type,
             "property_subtype": r.property_subtype,
+            "calc_basis": r.calc_basis,
+            "stamp_duty_type": r.stamp_duty_type,
             "stamp_duty_value": float(r.stamp_duty_value),
             "transfer_duty_value": float(r.transfer_duty_pct or 0),
+            "reg_fee_type": r.reg_fee_type,
             "reg_fee_value": float(r.reg_fee_value),
             "effective_from": str(r.effective_from),
-            "effective_to": str(r.effective_to),
+            "effective_to": str(r.effective_to) if r.effective_to else None,
             "authority_citation": r.authority_citation,
+            "verification_status": r.verification_status,
+            "notes": r.notes,
         }
         for r in rates
+    ]
+
+
+@router.get("/governance-audit")
+def admin_get_governance_audit(
+    limit: int = Query(50, ge=1, le=200),
+    session: Session = Depends(get_session),
+    _: AuthUser = Depends(require_admin_token),
+):
+    """Retrieve admin governance audit logs (rate approvals and policy updates)."""
+    rows = session.query(AdminAuditLog).order_by(AdminAuditLog.created_at.desc()).limit(limit).all()
+    return [
+        {
+            "id": row.id,
+            "action": row.action,
+            "target_type": row.target_type,
+            "target_id": row.target_id,
+            "instrument_code": row.instrument_code,
+            "reviewed_by": row.reviewed_by,
+            "details": row.details,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
+
+
+@router.get("/feedback")
+def admin_get_pilot_feedback(
+    limit: int = Query(50, ge=1, le=200),
+    session: Session = Depends(get_session),
+    _: AuthUser = Depends(require_admin_token),
+):
+    """Retrieve officer pilot feedback submissions."""
+    rows = session.query(PilotFeedback).order_by(PilotFeedback.created_at.desc()).limit(limit).all()
+    return [
+        {
+            "id": row.id,
+            "user_role": row.user_role,
+            "username": row.username,
+            "query_text": row.query_text,
+            "response_text": row.response_text,
+            "rating": row.rating,
+            "correction_note": row.correction_note,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
     ]
 
 

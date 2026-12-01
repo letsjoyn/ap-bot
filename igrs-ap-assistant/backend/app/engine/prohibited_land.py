@@ -124,14 +124,14 @@ def check_prohibited_land(
     else:
         return ProhibitedCheckResult(
             is_prohibited=False,
-            status="NOT_FOUND",
+            status="CARD_PRIMME_VERIFICATION_REQUIRED",
             survey_number=norm_sy,
             village=village,
             district=district,
             statutory_directive=(
-                "No matching record was found in the offline knowledge base. This is not proof that the property is clear or registerable. "
-                "Check the official Section 22-A search at https://registration.ap.gov.in."
+                "Offline dummy Section 22-A parcel data is disabled. This is not proof that the property is clear or registerable. "
+                "Verify this survey number in the live Prohibited Properties search in CARD PRIMME at https://registration.ap.gov.in."
             ),
-            legal_citation="The Registration Act, 1908 (Section 22-A lookup; no clearance provided); official AP search: https://registration.ap.gov.in",
-            remarks="No matching record in the offline knowledge base; official verification is still required.",
+            legal_citation="The Registration Act, 1908 (Section 22-A — live verification required via CARD PRIMME: https://registration.ap.gov.in)",
+            remarks="Live CARD PRIMME verification required; no offline clearance provided.",
         )

@@ -72,9 +72,16 @@ def test_stage6_queue_pairs_staged_rates_with_runtime():
         session.close()
 
 
+from backend.app.core.auth import create_access_token
+
+
 def test_admin_stage6_queue_endpoint():
+    token, _ = create_access_token("stage6_admin", "ADMIN")
     with TestClient(app) as client:
-        res = client.get("/api/admin/stage6/queue")
+        res = client.get(
+            "/api/admin/stage6/queue",
+            headers={"Authorization": f"Bearer {token}"},
+        )
         assert res.status_code == 200
         rows = res.json()
         assert len(rows) == 111

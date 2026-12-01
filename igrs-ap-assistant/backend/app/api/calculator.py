@@ -6,7 +6,7 @@ and that the direct calculator UI form hits.
 """
 from datetime import date
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -34,7 +34,15 @@ from backend.app.engine.verification import verify_check_slip, sign_and_archive_
 from backend.app.engine.prohibited_land import check_prohibited_land, ProhibitedCheckResult
 
 from backend.app.engine.gemini_agent import is_gemini_available, run_gemini_chat
-from backend.app.db.models import CardCheckSlipRecord, ProhibitedProperty
+from backend.app.engine.session_context import clear_session_slots
+from backend.app.core.auth import (
+    AuthUser,
+    authenticate_pilot_user,
+    create_access_token,
+    get_optional_user,
+    require_authenticated_user,
+)
+from backend.app.db.models import CardCheckSlipRecord, PilotFeedback, ProhibitedProperty
 import json
 from pathlib import Path
 
@@ -358,16 +366,17 @@ def api_system_status(session: Session = Depends(get_session)):
     gemini_on = is_gemini_available()
     prohibited_count = session.query(ProhibitedProperty).count()
     slip_count = session.query(CardCheckSlipRecord).count()
-    total_rates = session.query(DutyRate).count()
     verified_rates = session.query(DutyRate).filter(DutyRate.verification_status == "VERIFIED").count()
+    pending_rates = session.query(DutyRate).filter(DutyRate.verification_status == "PENDING_REVIEW").count()
+    reverted_rates = session.query(DutyRate).filter(DutyRate.verification_status == "REVERTED").count()
+    total_rates = verified_rates + pending_rates
     pending_codes = sorted({
         row[0]
         for row in session.query(DutyRate.instrument_code)
-        .filter(DutyRate.verification_status != "VERIFIED")
+        .filter(DutyRate.verification_status == "PENDING_REVIEW")
         .all()
         if row[0]
     })
-    pending_rates = total_rates - verified_rates
 
     collection = get_chroma_collection()
     try:
@@ -400,6 +409,7 @@ def api_system_status(session: Session = Depends(get_session)):
         "stage7_rag_records": stage7_records,
         "verified_rates": verified_rates,
         "pending_review_rates": pending_rates,
+        "reverted_rates": reverted_rates,
         "pending_review_codes": pending_codes,
         "total_rates": total_rates,
         "prohibited_records": prohibited_count,
@@ -415,17 +425,91 @@ def api_chat(req: ChatRequest, session: Session = Depends(get_session)):
     Routes to Gemini when available (or when req.use_gemini is True),
     otherwise uses deterministic local orchestrator.
     """
+    session_kwargs = {"session_id": req.session_id} if req.session_id is not None else {}
     if req.use_gemini is False:
-        return process_chat_message(session, req.message)
+        return process_chat_message(session, req.message, **session_kwargs)
     if req.use_gemini is True or is_gemini_available():
-        return run_gemini_chat(session, req.message)
-    return process_chat_message(session, req.message)
+        return run_gemini_chat(session, req.message, **session_kwargs)
+    return process_chat_message(session, req.message, **session_kwargs)
 
 
 @router.post("/chat/gemini", response_model=ChatResponse)
 def api_chat_gemini(req: ChatRequest, session: Session = Depends(get_session)):
     """Force Gemini-powered conversational turn."""
-    return run_gemini_chat(session, req.message)
+    session_kwargs = {"session_id": req.session_id} if req.session_id is not None else {}
+    return run_gemini_chat(session, req.message, **session_kwargs)
+
+
+class ResetChatRequest(BaseModel):
+    session_id: Optional[str] = None
+
+
+@router.post("/chat/reset")
+def api_chat_reset(req: ResetChatRequest = ResetChatRequest()):
+    """Clear multi-turn slot carryover state for the given chat session."""
+    clear_session_slots(req.session_id)
+    return {"status": "reset", "session_id": req.session_id}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@router.post("/auth/login")
+def api_auth_login(req: LoginRequest):
+    """Authenticate a pilot OFFICER or ADMIN user and return a signed bearer token."""
+    user = authenticate_pilot_user(req.username, req.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid pilot username or password")
+    token, expires_at = create_access_token(user.username, user.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "username": user.username,
+        "role": user.role,
+        "expires_at": expires_at,
+    }
+
+
+@router.get("/auth/me")
+def api_auth_me(user: AuthUser = Depends(require_authenticated_user)):
+    """Return current authenticated pilot user and role."""
+    return {"username": user.username, "role": user.role}
+
+
+class FeedbackRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    response: str = Field(..., min_length=1)
+    rating: Literal["UP", "DOWN"]
+    correction_note: Optional[str] = None
+
+
+@router.post("/feedback")
+def api_submit_feedback(
+    req: FeedbackRequest,
+    session: Session = Depends(get_session),
+    user: Optional[AuthUser] = Depends(get_optional_user),
+):
+    """Record officer pilot feedback (rating and optional correction note)."""
+    entry = PilotFeedback(
+        user_role=user.role if user else "OFFICER",
+        username=user.username if user else "anonymous-pilot",
+        query_text=req.query,
+        response_text=req.response,
+        rating=req.rating,
+        correction_note=(req.correction_note or "").strip() or None,
+    )
+    session.add(entry)
+    session.commit()
+    session.refresh(entry)
+    return {
+        "status": "RECORDED",
+        "feedback_id": entry.id,
+        "user_role": entry.user_role,
+        "rating": entry.rating,
+        "created_at": entry.created_at.isoformat() if entry.created_at else None,
+    }
 
 
 

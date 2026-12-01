@@ -848,7 +848,7 @@ def test_gemini_normalizer_protects_legal_routes_and_day_precision(session):
         ChatPlan(intent="CALCULATION", amount_rupees="1000"),
         "party wants rectification deed, just 1000 rs fee or fresh sale stamp duty?", supported,
     )
-    assert rectification.intent == "LOCAL_TOOL"
+    assert rectification.intent == "LEGAL_QUERY"
     assert rectification.instrument_codes == []
 
     agpa = _normalize_plan_from_message(
@@ -856,7 +856,7 @@ def test_gemini_normalizer_protects_legal_routes_and_day_precision(session):
         "party paid 1% sd on agpa back in 2008 under go 1481. now coming for final sale deed, can we adjust that 1%?",
         supported,
     )
-    assert agpa.intent == "LOCAL_TOOL"
+    assert agpa.intent == "LEGAL_QUERY"
     assert agpa.include_rates is False
 
     bits = _normalize_plan_from_message(
@@ -873,19 +873,28 @@ def test_gemini_returns_local_classification_answers_without_metadata_leaks(sess
 
     monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
     monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
-    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("targeted legal replies should stay deterministic"))
+    synth_evidences = []
+    monkeypatch.setattr(
+        agent,
+        "_synthesize",
+        lambda client, model, msg, plan, evidence: synth_evidences.append(evidence)
+        or "Synthesized: No adjustment under G.O.Ms.No. 1481 / C&IG Memo CCRA.3/6216/08A for concessional 1% AGPA duty.",
+    )
 
     family = run_gemini_chat(session, "when i have to give this land to my mother then? how much")
     assert family.intent == "LEGAL_QUERY"
     assert "Family Settlement" in family.reply and "03_06" in family.reply
     assert "PENDING_REVIEW" not in family.reply
     assert "Source-limited" not in family.reply
+    assert synth_evidences == []  # SQL family comparison stays deterministic
 
     agpa = run_gemini_chat(
         session,
         "party paid 1% sd on agpa back in 2008 under go 1481. now coming for final sale deed, can we adjust that 1%?",
     )
     assert agpa.intent == "LEGAL_QUERY"
+    assert synth_evidences  # legal prose routes through Stage 7 RAG + Gemini synthesis
+    assert "1481" in str(synth_evidences[-1].get("legal_sources"))
     assert "G.O.Ms.No. 1481" in agpa.reply
     assert "CCRA.3/6216/08A" in agpa.reply
 
@@ -1049,7 +1058,7 @@ def test_final_qa_clarifications_and_new_legal_routes(session):
     assert gpa.intent == "NEED_CLARIFICATION"
     assert "09_05" in gpa.reply and "09_04" in gpa.reply and "41_03" in gpa.reply
     assert "₹1,000 fixed" in gpa.reply and "₹50,000.00 (1%)" in gpa.reply
-    assert "₹2,00,000.00 (4%)" in gpa.reply
+    assert "₹2,50,000.00 (5%)" in gpa.reply
 
     old_sale = process_chat_message(session, "sale deed 20 lakhs executed in 2007, how much was total duty?")
     assert old_sale.intent == "NEED_CLARIFICATION"
@@ -1093,7 +1102,7 @@ def test_final_qa_cases_remain_deterministic_with_gemini_planner(session, monkey
         assert "PENDING_REVIEW" not in result.reply
         assert "authority=" not in result.reply
     assert synth_calls
-    assert any("legal_docs" in str(evidence) for evidence in synth_calls)
+    assert any(("legal_sources" in evidence or "legal_docs" in str(evidence)) for evidence in synth_calls)
 
 
 def test_paraphrase_router_and_partition_special_rate_regressions(session, monkeypatch):
@@ -1157,10 +1166,18 @@ def test_historical_agpa_adjustability_query_is_not_an_audit_comparison(session,
     query = "party paid 1% sd on agpa back in 2008 under go 1481. now coming for final sale deed, can we adjust that 1%?"
     monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
     monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="HISTORICAL_COMPARISON"))
-    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("AGPA adjustability answer must stay local"))
+    captured = []
+    monkeypatch.setattr(
+        agent,
+        "_synthesize",
+        lambda client, model, msg, plan, evidence: captured.append(evidence)
+        or "**No** — 1% duty paid under G.O.Ms.No. 1481 / C&IG Memo No. CCRA.3/6216/08A cannot be adjusted on subsequent sale deed.",
+    )
 
     result = run_gemini_chat(session, query)
     assert result.intent == "LEGAL_QUERY"
+    assert captured and captured[0].get("legal_sources")
+    assert "1481" in str(captured[0]["legal_sources"])
     assert "**No**" in result.reply
     assert "G.O.Ms.No. 1481" in result.reply and "CCRA.3/6216/08A" in result.reply
     assert result.audit_comparison is None

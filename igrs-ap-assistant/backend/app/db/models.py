@@ -164,6 +164,34 @@ class ProhibitedProperty(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class AdminAuditLog(Base):
+    """Immutable audit log of admin governance actions (rate approvals, prohibited updates)."""
+    __tablename__ = "admin_audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    action = Column(String(60), nullable=False)
+    target_type = Column(String(50), nullable=False)
+    target_id = Column(Integer, nullable=True)
+    instrument_code = Column(String(50), nullable=True)
+    reviewed_by = Column(String(120), nullable=False)
+    details = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PilotFeedback(Base):
+    """Officer pilot feedback collected during the 2-week AP IGRS trial."""
+    __tablename__ = "pilot_feedback"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_role = Column(String(30), nullable=False, default="OFFICER")
+    username = Column(String(120), nullable=True)
+    query_text = Column(Text, nullable=False)
+    response_text = Column(Text, nullable=False)
+    rating = Column(String(20), nullable=False)  # UP / DOWN
+    correction_note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 
 # ---------------------------------------------------------------------------
 # Engine & session factory
