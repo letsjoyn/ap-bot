@@ -27,7 +27,10 @@ from backend.app.db.models import DutyRate
 from backend.app.engine.chatbot_orchestrator import (
     ChatResponse,
     _apply_followup_slot_carryover,
+    _clean_sro_note,
+    _has_explicit_area_token,
     _requested_fee_component,
+    _sanitize_user_reply,
     _small_agri_bit_inputs,
     detect_area_type,
     parse_all_rupee_amounts,
@@ -279,7 +282,7 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
         "release", "discharge", "reconvey", "satisfaction", "receipt", "rtdm", "r.t.d.m",
         "cancellation", "cancel", "clear", "closure",
     ))
-    is_sale_purchase = any(s in text for s in ("sale deed", "buy", "buying", "purchas", "buyer")) and not any(g in text for g in ("gift", "settle"))
+    is_sale_purchase = any(s in text for s in ("sale deed", "buy", "buying", "purchas", "buyer", "konnanu", "konna", "konugolu", "ammanu")) and not any(g in text for g in ("gift", "settle"))
 
     if "exchange" in text:
         candidates = ["06_01"]
@@ -384,10 +387,10 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
             "delay fine", "section 25", "sec 25", "late presentation", "time barred",
             "months late", "delayed", "months back", "months ago", "10x fine", "condone",
             "rule 38", "s.o. 240", "standing order 240",
-        ]))
+        ]) or ("executed" in text and "presented" in text and any(w in text for w in ("fine", "delay", "late"))))
         and not any(excl in text for excl in ["marriage", "stamp act sec 25"])
         and any(cue in text for cue in [
-            "register", "deed", "presentation", "document", "months", "section", "fine",
+            "register", "deed", "presentation", "presented", "document", "months", "section", "fine",
             "penalty", "condone", "dr", "district registrar", "time", "late", "back", "ago",
         ])
     )
@@ -448,7 +451,11 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     _is_challan_refund_query = (
         "challan" in text
         or "gso1/4660" in text
-        or ("refund" in text and any(k in text for k in ("stamp", "duty", "registration fee", "user charge", "rf", "excess", "unused")))
+        or (
+            bool(re.search(r"\brefunds?\b", text))
+            and not any(excl in text for excl in ("lease", "rent agreement", "rental agreement", "security deposit", "refundable"))
+            and any(k in text for k in ("stamp", "duty", "registration fee", "user charge", "rf", "excess", "unused"))
+        )
     )
     _is_sec41a_penalty_query = (
         ("41-a" in text or "41a" in text)
@@ -569,7 +576,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     recipient_known = bool(_FAMILY_REL_RE.search(text)) or any(
         term in text for term in ("non-relative", "non relative", "friend", "stranger", "unrelated", "family", "blood")
     )
-    jurisdiction_known = any(term in text for term in ("panchayat", "rural", "municipality", "municipal", "corporation", "corp", "village", "town"))
+    jurisdiction_known = _has_explicit_area_token(text)
     if gift_terms and parse_rupee_amount(message) > 0 and (not recipient_known or not jurisdiction_known):
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
         return plan.model_copy(update=updates)
@@ -635,19 +642,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     elif inferred_codes:
         updates["instrument_codes"] = inferred_codes
 
-    has_explicit_area = (
-        any(term in text for term in (
-            "corporation", "municipality", "municipal", "cantonment",
-            "selection grade", "special grade", "village panchayat", "gram panchayat",
-            "panchayat", "rural", "town",
-            "vijayawada", "vijyawada", "vizag", "visakhapatnam", "vishakhapatnam",
-            "guntur", "tirupati", "nellore", "kurnool", "kakinada",
-            "rajahmundry", "rajamahendravaram", "kadapa", "anantapur",
-            "eluru", "ongole", "chittoor", "machilipatnam", "vizianagaram", "srikakulam",
-        ))
-        or bool(re.search(r"\b(?:corp|gp|muni)\b", text))
-    )
-    if has_explicit_area:
+    if _has_explicit_area_token(text):
         updates["jurisdiction"] = detect_area_type(message)
 
     if "commercial" in text or "shop" in text or "office" in text:
@@ -1407,6 +1402,7 @@ def run_gemini_chat(
         if local_tool_result.intent in (
             "STRUCTURE_VALUE", "AREA_CONVERT", "DELAY_FINE", "PROHIBITED_CHECK",
             "DEED_SCHEDULE", "CALCULATION_OK", "CALCULATION_REFUSED", "GREETING", "USER_CHARGES",
+            "NEED_CLARIFICATION",
         ) or (targeted_local_legal and local_tool_result.intent in (
             "LEGAL_QUERY", "NEED_CLARIFICATION", "RATE_LOOKUP", "OUT_OF_SCOPE"
         )):
@@ -1540,7 +1536,7 @@ def run_gemini_chat(
                 top = sources[0]
                 answer = (
                     f"**Direct Answer:** Under **{top.act_name} ({top.section_or_rule})** "
-                    f"(`{top.authority_citation}`): {top.sro_guidance or top.title}"
+                    f"(`{top.authority_citation}`): {_clean_sro_note(top)}"
                 )
         else:
             answer = "**Direct Answer:** Here are the verified Andhra Pradesh IGRS statutory rate records and details."
@@ -1576,7 +1572,7 @@ def run_gemini_chat(
 
     response_sources = [source.model_dump() for source in sources] or None
     return ChatResponse(
-        reply=answer,
+        reply=_sanitize_user_reply(answer),
         intent=local_intent,
         card_slip=slip,
         audit_comparison=(local_tool_result.audit_comparison if local_tool_result else None),

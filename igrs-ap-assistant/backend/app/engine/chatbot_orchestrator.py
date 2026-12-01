@@ -288,6 +288,93 @@ def parse_date_from_text(text: str) -> date:
     return date.today()
 
 
+def parse_all_dates_from_text(text: str) -> list[tuple[int, date]]:
+    """Extract all explicit calendar dates from text in character-offset order."""
+    months = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    mon_pat = "|".join(f"{k}[a-z]*" for k in months)
+    spans: list[tuple[int, int, date]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= ps or s >= pe) for ps, pe, _ in spans)
+
+    for m in re.finditer(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", text):
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if not _overlaps(m.start(), m.end()):
+                spans.append((m.start(), m.end(), d))
+        except ValueError:
+            pass
+
+    for m in re.finditer(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b", text):
+        try:
+            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            if not _overlaps(m.start(), m.end()):
+                spans.append((m.start(), m.end(), d))
+        except ValueError:
+            pass
+
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({mon_pat}),?\s+(\d{{4}})\b", text, re.IGNORECASE):
+        try:
+            d = date(int(m.group(3)), months[m.group(2)[:3].lower()], int(m.group(1)))
+            if not _overlaps(m.start(), m.end()):
+                spans.append((m.start(), m.end(), d))
+        except ValueError:
+            pass
+
+    for m in re.finditer(rf"\b({mon_pat})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b", text, re.IGNORECASE):
+        try:
+            d = date(int(m.group(3)), months[m.group(1)[:3].lower()], int(m.group(2)))
+            if not _overlaps(m.start(), m.end()):
+                spans.append((m.start(), m.end(), d))
+        except ValueError:
+            pass
+
+    for m in re.finditer(rf"\b({mon_pat})\s+(\d{{4}})\b", text, re.IGNORECASE):
+        try:
+            d = date(int(m.group(2)), months[m.group(1)[:3].lower()], 1)
+            if not _overlaps(m.start(), m.end()):
+                spans.append((m.start(), m.end(), d))
+        except ValueError:
+            pass
+
+    spans.sort(key=lambda item: item[0])
+    return [(pos, dt) for pos, _, dt in spans]
+
+
+def _sanitize_user_reply(text: str) -> str:
+    """Strip any raw internal staging/evidence metadata tokens before returning user prose."""
+    if not text:
+        return text
+    cleaned = re.sub(
+        r"Evidence record only\.\s*Do not treat as approved law/rate:\s*[^\n]*(?:\n)?",
+        "Note: Retrieved from a pending/secondary extract — verify against the official Act, Rule, or G.O. before official reliance.\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:authority|source review|provision review|extraction|temporal status)\s*=\s*[A-Z0-9_]+\s*;?\s*",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _clean_sro_note(top) -> str:
+    """Return user-safe source text, avoiding raw internal Evidence record metadata dumps."""
+    guidance = (getattr(top, "sro_guidance", None) or "").strip()
+    snippet = (getattr(top, "snippet", None) or "").strip()
+    title = (getattr(top, "title", None) or "").strip()
+    if guidance and not guidance.lower().startswith("evidence record only.") and "authority=" not in guidance:
+        return guidance
+    if snippet:
+        return f"{snippet}\n\n*(Secondary/unverified extract — confirm against the original Act or G.O. before official action.)*"
+    return title or "Retrieved statutory record — verify original Act or G.O. before official action."
+
+
 def parse_relative_execution_date(text: str) -> date | None:
     """Parse relative delay phrases like '9 months back', '4 months 18 days ago' into an execution date."""
     from datetime import timedelta
@@ -704,7 +791,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
 
     # 3. Family transfer heuristics (skip when explicitly a purchase/sale deed for wife/woman buyer)
     is_family = bool(_FAMILY_REL_RE.search(t))
-    is_sale_purchase = any(s in t for s in ("sale deed", "buy", "buying", "purchas", "buyer")) and not any(g in t for g in ("gift", "settle"))
+    is_sale_purchase = any(s in t for s in ("sale deed", "buy", "buying", "purchas", "buyer", "konnanu", "konna", "konugolu", "ammanu")) and not any(g in t for g in ("gift", "settle"))
     is_giving = any(g in t for g in ["giving", "give", "gift", "gifting", "settle", "settling", "transfer", "transferring", "hand over", "handing over", "bequeath"])
     is_panchayat = any(k in t for k in ["village panchayat", "gram panchayat", "panchayat", "village", "rural"]) or bool(re.search(r"\bgp\b", t))
 
@@ -798,18 +885,22 @@ def is_greeting(t: str) -> bool:
 
 
 def _explicit_deed_or_topic_mentioned(t_lower: str) -> bool:
-    """Return True when the user explicitly names a deed type or distinct legal/tool topic."""
+    """Return True when the user explicitly names a deed type, new transaction, or distinct tool topic."""
     deed_cues = (
         "sale deed", "gift", "settlement", "partition", "mortgage", "deposit of title", "dotd", "modt",
         "release", "exchange", "lease", "rent agreement", "rental agreement", "tenancy", "agpa", "dagpa",
         "development agreement", "construction agreement", "power of attorney", "adoption", "affidavit",
         "conveyance", "reconveyance", "user charge", "scanning charge", "book-1", "book 1", "book-3", "book-4",
         "marriage", "chit", "dotted", "rectification", "cancellation", "22-a", "22a", "22-b", "22b",
-        "section ", "article ", "rule ", "transfer duty", "delay fine", "structure", "convert",
+        "section ", "article ", "rule ", "transfer duty", "stamp duty", "registration fee", "reg fee",
+        "delay fine", "presented on", "time barred", "condone", "structure", "building value", "plinth",
+        "convert", "small bit", "small dry", "agricultural", "agri land", "cents", "acres", "guntas",
+        "ankanams", "sq.yd", "sq.ft", "audit", "back then", "historical", "compare", "versus",
+        "konnanu", "ammanu", "buying", "purchasing", "purchase", "selling",
     )
     if any(cue in t_lower for cue in deed_cues):
         return True
-    return bool(re.search(r"\b(?:poa|gpa|spa|sale)\b", t_lower))
+    return bool(re.search(r"\b(?:poa|gpa|spa|sale|buy|sell|vs\.?)\b", t_lower))
 
 
 def _has_explicit_area_token(t_lower: str) -> bool:
@@ -857,6 +948,8 @@ def _apply_followup_slot_carryover(
         return None
     if _explicit_deed_or_topic_mentioned(t_lower):
         return None
+    if _small_agri_bit_inputs(text) is not None or _is_structure_valuation_query(t_lower):
+        return None
 
     has_sheets = bool(re.search(r"\b\d{1,3}[\s\-]*(?:pages?|pgs?|sheets?)\b", text, re.IGNORECASE))
     has_date = _has_explicit_user_date_token(text)
@@ -869,12 +962,30 @@ def _apply_followup_slot_carryover(
               else ("COMMERCIAL" if any(k in t_lower for k in ("commercial", "shop", "office"))
                     else ("RESIDENTIAL" if "residential" in t_lower else None)))
     )
-    if not (has_sheets or has_date or has_amt or has_area or new_subtype):
+    param_count = sum(bool(x) for x in (has_sheets, has_date, has_amt, has_area, new_subtype))
+    if param_count == 0:
+        return None
+
+    has_followup_cue = bool(
+        re.search(
+            r"\b(?:what\s+if|and\s+if|how\s+about|instead|change\s+(?:it\s+)?to|changed\s+to|switch\s+to|make\s+it|make\s+that|suppose|same\s+(?:deed|property|flat|plot))\b",
+            t_lower,
+        )
+    )
+    is_compact_param_edit = (
+        len(t_lower.split()) <= 6
+        and param_count == 1
+        and not any(q in t_lower for q in ("how much", "what is", "calculate", "compute", "my wife", "my daughter", "my son", "my brother", "my sister"))
+    )
+    if not has_followup_cue and not is_compact_param_edit:
         return None
 
     code = str(slots["instrument_code"])
     alias = str(slots.get("deed_alias") or code)
     area = detect_area_type(text) if has_area else str(slots.get("area_type") or "ALL")
+    if code in ("03_05", "03_06") and has_area:
+        code = "03_05" if area == "GRAM_PANCHAYAT" else "03_06"
+        alias = code
     exec_d = parse_date_from_text(text) if has_date else date.fromisoformat(str(slots["execution_date"]))
     sheet_count = parse_sheet_count(text) if has_sheets else int(slots.get("sheet_count") or 10)
     consid = new_amt if has_amt else Decimal(str(slots.get("consideration_value") or "0"))
@@ -936,6 +1047,8 @@ def _apply_followup_slot_carryover(
 
     save_session_slots(session_id, {
         **slots,
+        "instrument_code": code,
+        "deed_alias": alias,
         "area_type": bd.area_type or area,
         "execution_date": str(exec_d),
         "sheet_count": sheet_count,
@@ -950,9 +1063,10 @@ def _apply_followup_slot_carryover(
     sd_auth = bd.sd_authority or (bd.citations[0] if bd.citations else "Schedule I-A")
     td_auth = bd.td_authority or ("AP Transfer Duty" if bd.transfer_duty > 0 else "Exempt (Not Applicable)")
     rf_auth = bd.rf_authority or "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013"
+    sheet_unit = "sheet" if sheet_count == 1 else "sheets"
     reply = (
         f"### Updated Calculation: `{code}` (Carryover from Session)\n\n"
-        f"**Direct Answer:** Applying the updated parameters (`{exec_d}`, `{bd.area_type or area}`, **{sheet_count} sheets**) "
+        f"**Direct Answer:** Applying the updated parameters (`{exec_d}`, `{bd.area_type or area}`, **{sheet_count} {sheet_unit}**) "
         f"on chargeable value **{format_inr(bd.chargeable_value)}**, **total statutory payable** is **{format_inr(bd.total_payable)}**.\n\n"
         f"| Fee Head | Statutory Rate / Rule | Amount Payable | Legal Authority |\n"
         f"| :--- | :--- | ---: | :--- |\n"
@@ -993,7 +1107,19 @@ def process_chat_message(
     message: str,
     session_id: Optional[str] = None,
 ) -> ChatResponse:
-    """Main routing and response generator."""
+    """Main routing and response generator (with final user-text sanitization)."""
+    resp = _process_chat_message_impl(session, message, session_id=session_id)
+    if resp.reply:
+        resp.reply = _sanitize_user_reply(resp.reply)
+    return resp
+
+
+def _process_chat_message_impl(
+    session: Session,
+    message: str,
+    session_id: Optional[str] = None,
+) -> ChatResponse:
+    """Core deterministic routing and response generator."""
     text = message.strip()
     t_lower = text.lower()
 
@@ -1128,8 +1254,8 @@ def process_chat_message(
             f"{direct_ans}\n\n"
             "| Document Category | Base Fee (≤ 10 Sheets) | Extra Sheets (> 10 @ ₹10/sheet) | Total User Charges |\n"
             "| :--- | ---: | ---: | ---: |\n"
-            f"| **Book-I Major Deeds** (Sale, Gift, Settlement, Partition, Release, Exchange, POA 42(e)/(g)) | {format_inr(uc['book1_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} sheets) | **{format_inr(uc['book1_total'])}** |\n"
-            f"| **Book-III/IV, Leases, Mortgages & Agreements** | {format_inr(uc['book34_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} sheets) | **{format_inr(uc['book34_total'])}** |\n\n"
+            f"| **Book-I Major Deeds** (Sale, Gift, Settlement, Partition, Release, Exchange, POA 42(e)/(g)) | {format_inr(uc['book1_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} {'sheet' if uc['extra_sheets'] == 1 else 'sheets'}) | **{format_inr(uc['book1_total'])}** |\n"
+            f"| **Book-III/IV, Leases, Mortgages & Agreements** | {format_inr(uc['book34_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} {'sheet' if uc['extra_sheets'] == 1 else 'sheets'}) | **{format_inr(uc['book34_total'])}** |\n\n"
             f"**Authority:** `{uc['citation']}`"
         )
         return ChatResponse(reply=reply, intent="USER_CHARGES")
@@ -1147,9 +1273,12 @@ def process_chat_message(
         "aadhaar", "aadhar", "g1/8686", "iar/8575", "file separately", "scanned with",
         "small bit", "small bits", "acre rate", "house site rate", "house-site rate", "34372",
         "small farmer", "marginal farmer", "crop loan", "agricultural loan", "g.o.ms.no. 15", "go 15/2007",
-        "challan", "refund", "gso1/4660", "41-a penalty", "41a penalty", "three times", "3x penalty",
+        "challan", "gso1/4660", "41-a penalty", "41a penalty", "three times", "3x penalty",
         "s3/7423", "17(1)(d)", "section 17", "compulsorily registr", "registrable", "section 71",
         "section 72", "section 73", "k.v. subba rao", "subba rao",
+    )
+    _refund_legal_q = bool(re.search(r"\brefunds?\b", t_lower)) and not any(
+        d in t_lower for d in ("lease", "rent agreement", "rental agreement", "security deposit", "refundable")
     )
     _has_amt_for_legal = parse_rupee_amount(text) > Decimal("0")
     _sec56_legal = (
@@ -1183,7 +1312,7 @@ def process_chat_message(
     is_legal_question = bool(
         _sec56_legal or _can_classification or _41a_proc_legal or _rectification_classification
         or _dotted_lands_question or _chit_fund_question or _collector_layout_question
-        or _td_abolition_question or _release_classification_q
+        or _td_abolition_question or _release_classification_q or _refund_legal_q
         or any(marker in t_lower for marker in legal_question_markers)
     )
 
@@ -1308,11 +1437,10 @@ def process_chat_message(
         term in t_lower for term in ("non-relative", "non relative", "not a relative", "friend", "stranger", "unrelated")
     )
     gift_value = parse_rupee_amount(text)
-    jurisdiction_terms = ("panchayat", "rural", "municipality", "municipal", "corporation", "corp", "village", "gp", "town")
     gift_missing = []
     if not recipient_known:
         gift_missing.append("recipient relationship (relative under Section 56(2) or non-relative)")
-    if not any(term in t_lower for term in jurisdiction_terms):
+    if not _has_explicit_area_token(t_lower):
         gift_missing.append("jurisdiction (Gram Panchayat or urban local body)")
     if gift_transfer_terms and gift_missing and gift_value > 0:
         r_rel_gp = _active_verified_rate("03_05", clar_date)
@@ -1609,10 +1737,10 @@ def process_chat_message(
             "delay fine", "section 25", "sec 25", "late presentation", "time barred",
             "months late", "delayed", "months back", "months ago", "10x fine", "condone",
             "rule 38", "s.o. 240", "standing order 240",
-        ]))
+        ]) or ("executed" in t_lower and "presented" in t_lower and any(w in t_lower for w in ("fine", "delay", "late"))))
         and not any(excl in t_lower for excl in ["marriage", "stamp act sec 25", "stamp act section 25"])
         and any(cue in t_lower for cue in [
-            "register", "deed", "presentation", "document", "months", "section", "fine",
+            "register", "deed", "presentation", "presented", "document", "months", "section", "fine",
             "penalty", "condone", "dr", "district registrar", "time", "late", "back", "ago",
         ])
     )
@@ -1620,10 +1748,19 @@ def process_chat_message(
         # Determine execution date and presentation date
         amt = parse_rupee_amount(text)
         proper_rf = amt if amt > 0 else Decimal("0")
-        date_tokens = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", text)
-        if len(date_tokens) >= 2:
-            exec_d = date.fromisoformat(date_tokens[0])
-            pres_d = date.fromisoformat(date_tokens[1])
+        all_dates = parse_all_dates_from_text(text)
+        if len(all_dates) >= 2:
+            pos0, d0 = all_dates[0]
+            pos1, d1 = all_dates[1]
+            ctx0 = t_lower[max(0, pos0 - 35):pos0]
+            ctx1 = t_lower[max(0, pos1 - 35):pos1]
+            if any(k in ctx0 for k in ("present", "submi")) and any(k in ctx1 for k in ("execut", "sign")):
+                exec_d, pres_d = d1, d0
+            else:
+                exec_d, pres_d = d0, d1
+        elif len(all_dates) == 1:
+            exec_d = all_dates[0][1]
+            pres_d = date.today()
         else:
             # Try relative offset like '9 months back', '4 months 18 days ago'
             exec_d_relative = parse_relative_execution_date(text)
@@ -1863,7 +2000,7 @@ def process_chat_message(
         "sale", "gift", "partition", "settlement", "mortgage", "deposit", "dotd",
         "deed", "lease", "rent agreement", "rental agreement", "agpa", "dagpa", "adoption", "affidavit", "buy", "buying",
         "sell", "selling", "purchasing", "purchase", "development", "agreement",
-        "gpa", "power of attorney", "release", "exchange"
+        "gpa", "power of attorney", "release", "exchange", "konnanu", "konna", "konugolu", "ammanu",
     ]) or has_family_transfer or has_partition_split or has_dagpa_builder
     
     is_tax_intent = any(k in t_lower for k in [
@@ -2174,7 +2311,7 @@ def process_chat_message(
                 k in f"{top.content} {top.sro_guidance}".lower()
                 for k in ("multiple documents shall not be insisted upon", "record of rights")
             ):
-                source_note = top.sro_guidance or top.snippet or top.title
+                source_note = _clean_sro_note(top)
                 reply = (
                     f"**Direct Answer:** **No** — under **Govt. Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I, dt. 23.03.2022** "
                     f"(Paras 5–7 read with **Section 4(3)** & **Section 2(a)** of the **A.P. Dotted Lands Act, 2017** and **Section 6** of the AP ROR Act), "
@@ -2189,7 +2326,7 @@ def process_chat_message(
                     "Verify the original Act and relevant notification before acting."
                 )
             elif getattr(top, "authority_status", "") == "LEGACY_SECONDARY_SUMMARY_UNVERIFIED":
-                source_note = top.sro_guidance or top.snippet or top.title
+                source_note = _clean_sro_note(top)
                 reply = (
                     f"**Direct Answer:** Because this retrieves a **secondary-source summary** (`{top.authority_citation}`), "
                     f"I **cannot safely classify** this matter on this summary alone without confirming the original Full Bench text and full deed recitals.\n\n"
@@ -2197,7 +2334,7 @@ def process_chat_message(
                     f"**Source:** `{top.authority_citation}`."
                 )
             else:
-                source_note = top.sro_guidance or top.snippet or top.title
+                source_note = _clean_sro_note(top)
                 reply = (
                     f"**Direct Answer:** The retrieved source addresses this topic, but does not by itself resolve every fact in your question. "
                     f"It states: {source_note}\n\n"
@@ -2307,6 +2444,18 @@ def process_chat_message(
                 advance_amount=lease_advance, advance_is_refundable=adv_refundable, total_rent=lease_total_rent or None,
             )
             if residential.status == commercial.status == "OK":
+                adv_note = ""
+                if lease_advance > Decimal("0"):
+                    if adv_refundable is True:
+                        adv_note = (
+                            f"\n\n- **Refundable Security Deposit (`{format_inr(lease_advance)}`):** "
+                            "**₹0.00 Stamp Duty (Exempt)** per C&IG Memo No. `S1/4813/2008` & Memo No. `CCRA1/13429/2008`."
+                        )
+                    else:
+                        adv_note = (
+                            f"\n\n- **Advance / Deposit (`{format_inr(lease_advance)}`):** "
+                            f"**{format_inr(residential.advance_stamp_duty)}** (at **2%** under Art. 31(c) if non-refundable advance/premium; **₹0.00** if purely refundable security deposit)."
+                        )
                 return ChatResponse(
                     reply=(
                         "### Lease Estimate — Property Use Needed\n\n"
@@ -2314,7 +2463,8 @@ def process_chat_message(
                         "Because you did not specify residential or commercial use, here are both rate-based estimates; confirm the correct property type.\n\n"
                         "| Property type | Rent Stamp Duty | Registration Fee | User Charge | Total (no advance) |\n|---|---:|---:|---:|---:|\n"
                         f"| Residential | {format_inr(residential.rent_stamp_duty)} ({residential.stamp_duty_rate}) | {format_inr(residential.registration_fee)} | {format_inr(residential.user_charge)} | {format_inr(residential.total_payable)} |\n"
-                        f"| Commercial | {format_inr(commercial.rent_stamp_duty)} ({commercial.stamp_duty_rate}) | {format_inr(commercial.registration_fee)} | {format_inr(commercial.user_charge)} | {format_inr(commercial.total_payable)} |\n\n"
+                        f"| Commercial | {format_inr(commercial.rent_stamp_duty)} ({commercial.stamp_duty_rate}) | {format_inr(commercial.registration_fee)} | {format_inr(commercial.user_charge)} | {format_inr(commercial.total_payable)} |"
+                        f"{adv_note}\n\n"
                         "Authority: Art. 31 · G.O.Ms.No. 588, Rev (Regn-I), dt. 04.12.2013."
                     ),
                     intent="NEED_CLARIFICATION",

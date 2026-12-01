@@ -305,7 +305,8 @@ def _get_user_charge(
         total = base_charge + extra_charge
         detail = f"Rs.{base_charge} (up to 10 sheets)"
         if extra_sheets > 0:
-            detail += f" + Rs.{extra_charge} ({extra_sheets} extra sheets)"
+            sheet_word = "extra sheet" if extra_sheets == 1 else "extra sheets"
+            detail += f" + Rs.{extra_charge} ({extra_sheets} {sheet_word})"
         detail += f" [{citation}]"
         return total, detail
 
@@ -328,7 +329,8 @@ def _get_user_charge(
         total = base_charge + extra_charge
         detail = f"Rs.{base_charge} (up to 10 sheets)"
         if extra_sheets > 0:
-            detail += f" + Rs.{extra_charge} ({extra_sheets} extra sheets)"
+            sheet_word = "extra sheet" if extra_sheets == 1 else "extra sheets"
+            detail += f" + Rs.{extra_charge} ({extra_sheets} {sheet_word})"
         detail += f" [{citation}]"
         return total, detail
 

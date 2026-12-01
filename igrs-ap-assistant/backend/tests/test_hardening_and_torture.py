@@ -8,6 +8,7 @@ Regression tests for final hardening pass (Parts 1 & 2):
 6. Registration Act RAG gaps: Sec. 17(1)(d) AP Act 4 of 1999 (11-month lease) & Sec. 72 Refusal Appeal (30 days).
 7. Current Transfer Duty grounding (1.5% / 0.5%, zero Dairy 2010 2%-3% leak), woman buyer note, & Art. 46 co-parceners Release.
 """
+from datetime import date
 from decimal import Decimal
 import pytest
 from fastapi.testclient import TestClient
@@ -395,3 +396,168 @@ def test_frontend_wires_chat_session_id_and_reset_endpoint(client):
     html = client.get("/").text
     assert "/api/chat/reset" in html
     assert "igrs_chat_session_id" in html
+
+
+# ---------------------------------------------------------------------------
+# 45-Question Stress-Test Bug Fixes (Carryover, Delay 2-Dates, Lease/Sanitizer, 03_06 Gift)
+# ---------------------------------------------------------------------------
+
+def test_carryover_never_hijacks_standalone_tools_or_english_telugu_queries_and_singular_sheet(session):
+    sid = "stress-bug1-carryover"
+    clear_session_slots(sid)
+
+    t1 = process_chat_message(
+        session,
+        "Calculate stamp duty for a 50L flat sale deed in Vijayawada Corporation executed on 10 june 2008",
+        session_id=sid,
+    )
+    assert t1.intent == "CALCULATION_OK"
+    assert t1.card_slip["execution_date"] == "2008-06-10"
+
+    t2 = process_chat_message(session, "what if it has 1 sheet?", session_id=sid)
+    assert t2.intent == "CALCULATION_OK"
+    assert "1 sheet)" in t2.reply or "**1 sheet**" in t2.reply
+    assert "1 sheets" not in t2.reply
+
+    # Standalone new queries must NOT inherit 2008 date or 1-sheet count
+    today_iso = date.today().isoformat()
+    t3 = process_chat_message(
+        session,
+        "my wife is buying a 60 lakh flat in vijayawada corporation",
+        session_id=sid,
+    )
+    assert t3.intent == "CALCULATION_OK"
+    assert t3.card_slip["instrument_code"] == "01_01"
+    assert t3.card_slip["execution_date"] == today_iso
+    assert Decimal(str(t3.card_slip["user_charge"])) == Decimal("500")
+
+    t4 = process_chat_message(
+        session,
+        "anna 22 lakhs plot konnanu guntur lo stamp duty entha",
+        session_id=sid,
+    )
+    assert t4.intent == "CALCULATION_OK"
+    assert t4.card_slip["instrument_code"] == "01_01"
+    assert t4.card_slip["execution_date"] == today_iso
+    assert Decimal(str(t4.card_slip["user_charge"])) == Decimal("500")
+
+    t5 = process_chat_message(
+        session,
+        "small dry agricultural bit of 8 cents in municipality with agri land on 2 sides",
+        session_id=sid,
+    )
+    assert t5.intent == "LEGAL_QUERY"
+    assert "MV1/34372/92" in t5.reply
+
+    t6 = process_chat_message(
+        session,
+        "20 lakhs plot in vijayawada 2007 vs now audit check",
+        session_id=sid,
+    )
+    assert t6.intent == "AUDIT_COMPARE"
+
+
+def test_delay_fine_parses_two_explicit_dates_across_formats(session, monkeypatch):
+    q = "document executed on 1 jan 2026 and presented on 15 june 2026, registration fee is 10000. how much delay fine?"
+    res = process_chat_message(session, q)
+    assert res.intent == "DELAY_FINE"
+    assert res.fine_data["status"] == "OK"
+    assert res.fine_data["days_late"] == 45
+    assert res.fine_data["fine_multiplier"] == 5
+    assert Decimal(str(res.fine_data["fine_amount"])) == Decimal("50000")
+    assert "2026-01-01" in res.reply and "2026-06-15" in res.reply
+
+    q_rev = "document presented on 15-06-2026 after being executed on 01-01-2026, registration fee is 10000. delay fine?"
+    res_rev = process_chat_message(session, q_rev)
+    assert res_rev.intent == "DELAY_FINE"
+    assert res_rev.fine_data["fine_multiplier"] == 5
+    assert Decimal(str(res_rev.fine_data["fine_amount"])) == Decimal("50000")
+
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    g_res = run_gemini_chat(session, q)
+    assert g_res.intent == "DELAY_FINE"
+    assert g_res.fine_data["fine_multiplier"] == 5
+    assert Decimal(str(g_res.fine_data["fine_amount"])) == Decimal("50000")
+
+
+def test_lease_refundable_deposit_routing_and_reply_sanitizer(session, monkeypatch):
+    from backend.app.engine.chatbot_orchestrator import _sanitize_user_reply
+
+    q_lease = "lease deed for 5 years with monthly rent 25000 and refundable security deposit 150000"
+    res = process_chat_message(session, q_lease)
+    assert res.intent in ("NEED_CLARIFICATION", "CALCULATION_OK")
+    assert "AAR is ₹3,00,000.00" in res.reply
+    assert "Refundable Security Deposit" in res.reply
+    assert "₹0.00" in res.reply
+    assert "Evidence record only." not in res.reply
+
+    raw_leak = (
+        "Answer header.\nEvidence record only. Do not treat as approved law/rate: "
+        "authority=SECONDARY_COMPILATION_UNVERIFIED; source review=PENDING_REVIEW; "
+        "provision review=PENDING_REVIEW; extraction=TEXT_LAYER; temporal status=DATE_WINDOW_UNKNOWN.\nNext line."
+    )
+    sanitized = _sanitize_user_reply(raw_leak)
+    assert "Evidence record only." not in sanitized
+    assert "authority=" not in sanitized
+    assert "PENDING_REVIEW" not in sanitized
+
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LEGAL_QUERY", search_query="lease security deposit"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: raw_leak)
+    g_lease = run_gemini_chat(session, q_lease)
+    assert "AAR is ₹3,00,000.00" in g_lease.reply
+    assert "Refundable Security Deposit" in g_lease.reply
+    assert "Evidence record only." not in g_lease.reply
+
+
+def test_urban_relative_gift_03_06_and_gp_03_05_carryover_flow(session, monkeypatch):
+    sid = "stress-bug4-gift"
+    clear_session_slots(sid)
+
+    r1 = process_chat_message(session, "gift deed of 25 lakhs to daughter in guntur", session_id=sid)
+    assert r1.intent == "CALCULATION_OK"
+    assert r1.card_slip["instrument_code"] == "03_06"
+    assert r1.card_slip["area_type"] == "MUNICIPAL_CORP"
+    assert Decimal(str(r1.card_slip["stamp_duty"])) == Decimal("50000")
+    assert Decimal(str(r1.card_slip["transfer_duty"])) == Decimal("37500")
+    assert Decimal(str(r1.card_slip["total_payable"])) == Decimal("98000")
+
+    r2 = process_chat_message(session, "what if it is in a gram panchayat instead?", session_id=sid)
+    assert r2.intent == "CALCULATION_OK"
+    assert r2.card_slip["instrument_code"] == "03_05"
+    assert r2.card_slip["area_type"] == "GRAM_PANCHAYAT"
+    assert Decimal(str(r2.card_slip["transfer_duty"])) == Decimal("12500")
+    assert Decimal(str(r2.card_slip["total_payable"])) == Decimal("73000")
+
+    r3 = process_chat_message(session, "what if it has 16 pages?", session_id=sid)
+    assert r3.intent == "CALCULATION_OK"
+    assert r3.card_slip["instrument_code"] == "03_05"
+    assert Decimal(str(r3.card_slip["user_charge"])) == Decimal("560")
+
+    # Verify Gemini path also resolves 03_06 cleanly + saves session_id for follow-up GP switch
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    sid_g = "stress-bug4-gift-gemini"
+    clear_session_slots(sid_g)
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LEGAL_QUERY"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    g1 = run_gemini_chat(session, "gift deed of 25 lakhs to daughter in guntur", session_id=sid_g)
+    assert g1.intent == "CALCULATION_OK"
+    assert g1.card_slip["instrument_code"] == "03_06"
+    assert Decimal(str(g1.card_slip["transfer_duty"])) == Decimal("37500")
+
+    g2 = run_gemini_chat(session, "what if it is in a gram panchayat instead?", session_id=sid_g)
+    assert g2.intent == "CALCULATION_OK"
+    assert g2.card_slip["instrument_code"] == "03_05"
+    assert Decimal(str(g2.card_slip["transfer_duty"])) == Decimal("12500")
+
