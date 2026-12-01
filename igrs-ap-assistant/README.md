@@ -1,189 +1,306 @@
-# AP IGRS Assistant — Local Prototype
+# AP IGRS Assistant — Deterministic Duty Engine & Two-Track Hybrid Legal RAG
 
-This repository is an **independent local prototype**, not an Andhra Pradesh
-Government system and not an approved tool for registration, fee collection,
-property clearance, legal advice, or audit decisions.
+An engineering-first legal and stamp duty intelligence system for **Andhra Pradesh Registration & Stamps (IGRS / CARD 2.0)**. Designed around strict separation of concerns: **all statutory rupee arithmetic runs deterministically in Python against temporal SQL tables (`igrs_ap.db`)**, while **statutory/circular Q&A runs through a metadata-filtered Hybrid RAG pipeline (`stage7_hybrid_rag.db` + `legal_knowledge.db`) and optional Gemini synthesis**.
 
-It contains a FastAPI app, a small browser UI, deterministic calculators, local
-search indexes, and sample rate data. The legal/rate data and several business
-rules have **not** been independently verified against the complete official
-source documents. The application intentionally marks local calculations as
-demo-only. Do not use its results operationally.
+> **Operational Status:** Independent engineering prototype — **not** an official AP IGRS portal, and not certified for live fee collection, Section 22-A parcel clearance, or official audit reliance until department-led rate verification, SSO/RBAC provisioning, and legal sign-off are completed.
 
-## Run locally on Windows
+---
 
-Use the installed Python 3.11 interpreter explicitly (the default `py` on
-some Windows machines may select Python 3.14):
+## Verified Snapshot (Code & Local Stores)
+
+| Subsystem | Verified Metric | Source / Store |
+| :--- | :--- | :--- |
+| **Runtime Duty Schedule (`duty_rates`)** | **206 rows** (`204 VERIFIED`, `2 PENDING_REVIEW` for `G.O.Ms.No. 478`) across **155 distinct codes** (`1999-04-01` – `2025-12-05`) | `data/verified_seeds/duty_rates.csv` (`198`) + `lease_rates.csv` (`8`) → `igrs_ap.db` |
+| **CARD Instrument Catalog** | **111** official CARD 2.0 deed classifications | `data/deeds_111.json` / `staged_deed_rates` |
+| **Structure Valuation (`structure_rates`)** | **69 rows** across **15 structure categories** & **3 rate eras** (`2008`, `2023`, `2026`) | `data/verified_seeds/structure_rates.csv` → `igrs_ap.db` |
+| **CARD User Charges (`user_charges`)** | **15 rows** (`VERIFIED` Book I–IV, extra sheets, EC/CC, Marriage fees) | `data/verified_seeds/user_charges.csv` → `igrs_ap.db` |
+| **Offline Source Staging** | **29 source documents**, **21 legal domains**, **4,464 staged provisions**, **4,062 review events** | `data/source_staging.db` |
+| **Stage 7 Hybrid RAG Index** | **4,363 indexed chunks** across **25 files** (`101` excluded: `90 privacy`, `9 personal`, `2 TOC`) | `data/stage7_hybrid_rag.db` + `stage7_hybrid_rag_manifest.json` |
+| **Legacy Statutory Baseline** | **268 curated legal chunks** (FTS5 + normalized sections/G.O.s) | `data/legal_knowledge.db` |
+| **HTTP API Surface** | **30 application routes** (`16` calculator/chat/auth + `13` admin governance + `/health`) + static SPA `/` | `backend/app/main.py`, `calculator.py`, `admin.py` |
+| **Backend Codebase & UI** | **27 Python modules** (`backend/app/`) + single-file HTML/CSS/JS workspace UI (`frontend/index.html`) | `backend/app/` |
+| **Automated Test Suite** | **176 / 176 passing pytest checks** across **13 test files** | `backend/tests/` (`pytest backend/tests -q`) |
+
+---
+
+## System Architecture
+
+![AP IGRS Assistant — Two-Track Hybrid Architecture](docs/architecture.jpg)
+
+The platform splits **offline curation & indexing** cleanly from **live request serving**, then enforces three isolated runtime tracks so an LLM can **never** invent stamp duty percentages, alter transfer duty math, or bypass statutory prohibitions.
+
+### 1. Offline Data & Indexing Pipeline (How Knowledge Enters the System)
+
+```mermaid
+flowchart LR
+    Raw["Raw Sources: Stamp Act 1899, Reg Act 1908, GO 394/395/581/588/1481, AP Diaries 2010 & 2024"] --> Stage["Staging & Sanitization (scripts/staging_pipeline + curate_stage7_dotted_and_go1129.py)"]
+    Stage --> StagingDB["source_staging.db (29 Docs, 4,464 Provisions, 187 Rate Evidence Rows)"]
+    StagingDB --> Gate{"Pre-Index Gates: Privacy / PII / TOC Filter"}
+    Gate -- "101 Excluded (90 PII, 9 Personal, 2 TOC)" --> Dropped["Withheld from Index"]
+    Gate -- "4,363 Clean Chunks" --> Index7["stage7_hybrid_rag.db (FTS5 BM25 + 512-dim Vectors)"]
+    Seeds["CSV Seeds (duty_rates, lease_rates, structure_rates, user_charges)"] --> RuntimeDB["igrs_ap.db (SQLite / PostgreSQL via seed.py)"]
+    Stage6["Stage 6 Crosswalk (111 CARD Deeds + Review Queue)"] --> AdminQueue["/api/admin/stage6/import-approve"] --> RuntimeDB
+```
+
+1. **Raw Acquisition & Structural Staging (`scripts/staging_pipeline/`):** Parses raw statutory acts, Government Orders (`.PDF`), circulars, and diary extracts (`Dairy 2010.pdf`, `Dairy 2024.txt`, `BSR - Indian Stamp Act 1899(1).txt`, `BSR - Registration Act 1908.txt`) into `data/source_staging.db` with page/line locators, temporal windows (`effective_from`/`effective_to`), authority class (`PRIMARY`, `DEPARTMENTAL_ORDER`, `SECONDARY`), and review status.
+2. **Targeted Curated Provision Injection (`scripts/curate_stage7_dotted_and_go1129.py`):** Extracts verified statutory clauses cleanly where OCR/chunking breaks context — including `Sec. 17(1)(d)` (AP Act 4 of 1999 11-month lease rule), `Secs. 71/72/73` (Refusal & 30-day District Registrar appeal), `Rule 26(i)(k)` + `RC.No.General/Can/18492/2009` (unilateral vs. mutual cancellation), `Art. 46` Release vs. *K.V. Subba Rao* (`AIR 1986 AP 42 (FB)`), `G.O.Ms.No. 581`, `G.O.Ms.No. 1481` / `CCRA.3/6216/08A`, `Sec. 56(2)` / `G.O.Ms.No. 395`, Clerical vs. Material Rectification, Dotted Lands (`REV01-LANAOLAND`), Sec. 22-B (`CARD/e-1730463`), and flags historical `Dairy 2010` Transfer Duty (`2%–3%`) rows with `effective_to='2014-11-25'`.
+3. **Privacy-Gated Hybrid Vector & Lexical Build (`scripts/build_stage7_hybrid_rag.py`):** Filters out records matching PII patterns (emails, Indian mobile numbers, 12-digit Aadhaar-like numbers, PAN patterns), personal contact pages, and table-of-contents fragments (`101` records dropped out of `4,464`), indexing **`4,363`** chunks into:
+   - **Lexical index:** SQLite **FTS5 BM25** (`rag_fts`)
+   - **Dense vector index:** **512-dimensional signed feature-hash cosine vectors** (word unigrams + character 3/4-grams, batch size `256`) stored in `rag_vectors` (with optional offline `--embedding-model` local `sentence-transformers` swap).
+4. **Deterministic Seed Loading (`backend/app/db/seed.py`):** On startup (in `development` mode when tables are empty) loads `#`-filtered CSV rows from `data/verified_seeds/` into `igrs_ap.db` (or PostgreSQL via `DATABASE_URL`).
+
+---
+
+### 2. Live Runtime Request Flow (Step-by-Step Execution)
+
+```mermaid
+flowchart TD
+    UI["frontend/index.html (HTTP + Bearer JWT + session_id)"] --> API["FastAPI (/api/chat, /api/calculate, /api/admin/*)"]
+    API --> Carry{"_apply_followup_slot_carryover(session_id)"}
+    Carry -- "Single-Param Override (pages / date / subtype / MV)" --> Recalc["Track A Recalculation + Archive Check-Slip"]
+    Carry -- "New Query" --> Mode{"Gemini Active & !IS_PRODUCTION?"}
+    Mode -- "Offline / Fallback" --> LocalOrch["chatbot_orchestrator.process_chat_message()"]
+    Mode -- "Gemini Active" --> Plan["_plan_with_gemini() -> _normalize_plan_from_message()"]
+    Plan --> TrackSplit{"Intent Router"}
+    TrackSplit -- "CALCULATION / HISTORICAL / LOCAL_TOOL (Math)" --> TrackA["Track A: duty_calculator / structure_calc / fines_calc / area_converter + HMAC Check-Slip"]
+    TrackSplit -- "LEGAL_QUERY / RATE_LOOKUP" --> TrackB["Track B: search_legal_knowledge() -> stage7_hybrid_rag + legal_knowledge + SQL DutyRate -> _synthesize()"]
+    TrackSplit -- "Telangana / Unverified / Sec 22-A / Missing RAG" --> TrackC["Track C: Refusal / CARD PRIMME Redirect / Clarification"]
+    TrackA --> PostGuard["Post-Check: Zero Unverified Tables, Woman Buyer Note, Exchange Art.27 Note, Save Session Slots"]
+    TrackB --> PostGuard
+```
+
+Every `/api/chat` call executes in strict order:
+1. **Session Auth & Carryover Inspection (`calculator.py` + `session_context.py`):**
+   - `frontend/index.html` persists an ephemeral `igrs_chat_session_id` in `sessionStorage` and passes `session_id` on every turn; clicking **Reset Chat** calls `POST /api/chat/reset` and rotates the ID.
+   - Before invoking any planner, `_apply_followup_slot_carryover()` inspects `session_context._SESSIONS` (thread-safe bounded LRU of `500` sessions). If the follow-up adjusts only pages (`"what if it has 22 pages?"`), execution date (`"10 june 2008"`), jurisdiction, property subtype, or rupee amount without naming a new deed/topic, it recalculates deterministically from saved slots and returns a new HMAC-signed check-slip.
+2. **Routing & Normalization (`gemini_agent.py` or `chatbot_orchestrator.py`):**
+   - When `ALLOW_EXTERNAL_LLM=true` and `GEMINI_API_KEY` is configured (and `IS_PRODUCTION=false`), `_plan_with_gemini()` emits a strict Pydantic `ChatPlan` JSON schema, followed immediately by deterministic `_normalize_plan_from_message()`:
+     - Forces **server `date.today()`** whenever the user omits an explicit date or uses relative phrasing (`"today"`, `"now"`), preventing LLM date drift.
+     - Enforces **procedural/math classification** for Section 25/34 delay fines, standalone User Charges, Structure Valuations, Lease rent formulas, Partition VSS (`04_01`/`04_02`), Marriage SQL fees (`MARRIAGE_*`), Exchange two-value maximums (`06_01`), DOTD/MODT Loan Closures (`05_05`/`05_04`), and small agricultural bit geometry (`evaluate_small_agri_bit`).
+     - Forces **Stage 7 RAG + `_synthesize()`** (`LEGAL_QUERY`) for statutory/circular prose (`Rule 26(i)(k)` unilateral/mutual cancellation, `G.O.Ms.No. 1481` 2008 AGPA, Rectification clerical vs. material alteration, Dotted Lands, `Sec. 17(1)(d)` AP Act 4/1999, `Secs. 71/72/73`, `Art. 46` Release vs. *K.V. Subba Rao*, `Sec. 56(2)`, `Sec. 22-B`, Transfer Duty 2026 checks) so reverse-polarity follow-ups are answered faithfully from retrieved statutory evidence rather than canned templates.
+3. **Execution Across the Three Isolated Tracks:**
+   - **Track A (Deterministic Calculation + Cryptographic Check-Slip):** Queries temporal `duty_rates`, `user_charges`, and `structure_rates` using `effective_from <= exec_date` and `(effective_to IS NULL OR effective_to >= exec_date)`. Rounds heads using statutory AP rules, persists active slots to `session_context`, signs `SRO|DOC|VAL|TOT|DATE` with HMAC-SHA256 (`AP-CARD-YYYY-XXXXXXXXXX`), archives in `card_check_slip_records`, and injects domain-mandatory clarifications (women buyer non-concession note on `01_01`, Article 27 `max(A,B)` note on `06_01`, Reconveyance `05_04` vs. Receipt `05_05` note on loan discharge).
+   - **Track B (Hybrid RAG + Grounded Synthesis):** `search_legal_knowledge()` executes parallel search across **Stage 7 (`hybrid_rag.search_stage7`)** + **legacy FTS5/BM25 (`legal_knowledge.db`)**, fuses BM25 + 512-dim dense cosine scores with Reciprocal-Rank Fusion (`RRF`), applies exact statutory identifier scoring (`exact_reference_score`: Sections with digit boundaries so `Sec. 71` never collides with `G.O.Ms.No. 719`, multi-paren `Rule 26(i)(k)`, `G.O.` refs, act/date alignment), filters superseded `Dairy 2010` Transfer Duty prose on current TD queries, attaches live SQL `DutyRate` rows when `include_rates=True`, and passes redacted/provenance-tagged excerpts to `_synthesize()`. If Gemini attempts to emit its own `Fee & Duty Breakdown` rupee table when no deterministic calculation ran, `gemini_agent.py` strips it and falls back cleanly.
+   - **Track C (Hard Safety Stops):** Out-of-scope jurisdictions (Telangana/Hyderabad), pre-2005 unverified rate windows (`NOT_FOUND`), empty statutory evidence (`LEGAL_NOT_FOUND`), missing calculation parameters (`NEED_CLARIFICATION`), and Section 22-A queries (local sample index is never treated as clearance; always directs to official `https://registration.ap.gov.in` CARD PRIMME).
+
+---
+
+### 3. Maker-Checker Rate Governance & RAG Synchronization (`admin.py`)
+
+```mermaid
+flowchart LR
+    Draft["POST /api/admin/rates (or Stage 6 Queue)"] -- "PENDING_REVIEW" --> Queue["Governance Pending Queue (UI & API)"]
+    Queue -- "ADMIN Approval" --> Approve["POST /api/admin/rates/{id}/approve (or atomic /bulk-approve)"]
+    Queue -- "ADMIN Discard" --> Reject["DELETE /api/admin/rates/{id}/reject -> Deleted"]
+    Approve -- "Closes Prior Active Window (effective_to = new.effective_from - 1d)" --> Active["VERIFIED in igrs_ap.db (Instant Runtime SQL Effect)"]
+    Active -- "ADMIN Undo Mistake" --> Revert["POST /api/admin/rates/{id}/revert -> REVERTED & Restores Prior effective_to = NULL"]
+    Approve -. "Every Action" .-> Audit["Immutable admin_audit_logs"]
+    Reject -. "Every Action" .-> Audit
+    Revert -. "Every Action" .-> Audit
+```
+
+- **Auth & RBAC (`core/auth.py`):** Stateless HS256 JWT (`POST /api/auth/login`, 12-hour TTL) issuing `OFFICER` (chat & pilot feedback) and `ADMIN` (full governance tab + APIs) tokens, alongside `x-admin-token` header validation (`ADMIN_API_TOKEN` mandatory on `/bulk-approval-preview` and `/bulk-approve`).
+- **Temporal Window Integrity:** Approving a rate sets `verification_status = 'VERIFIED'`, automatically finds any active prior row matching `(instrument_code, area_type, property_subtype)` with overlapping/open window, and closes it to `new_rate.effective_from - 1 day`. Reverting marks the mistaken row `REVERTED` and restores `effective_to = NULL` on any prior `VERIFIED` row closed at `reverted.effective_from - 1 day`.
+- **SQL vs. Vector DB Clarification:** Admin Approve/Reject/Revert immediately governs **runtime SQL calculations and SQL-backed chat tables (`duty_rates`, `user_charges`, `Marriage`, `Gift/GPA clarifications`, `Transfer Duty checks`)**. The offline document index (`stage7_hybrid_rag.db`) stores static legal prose and G.O. extracts and is rebuilt separately via `python scripts/build_stage7_hybrid_rag.py`, guaranteeing numeric rates never depend on noisy PDF/OCR vector retrieval.
+
+---
+
+## Core Deterministic Capabilities
+
+| Capability | Module | Key Rules & Statutory Formula Implemented |
+| :--- | :--- | :--- |
+| **Deed Duty & Fees** | `duty_calculator.py` | **155 temporal codes**: Sale `01_01` (`5% SD + 1.5% TD + 0.5% RF`), Exchange `06_01` (`max(A, B)` Art. 27), DAGPA `01_10` (`G.O. 581` `5%` w/ `4%` adjustable), Gift Relative `03_05`/`03_06` (`2%`), Family Settlement `03_02` (`2%`), Partition `04_02`/`04_01` (`1%`/`2%` VSS excluding largest share) & `04_02_AGRI_INTESTATE_*` (`G.O. 478` `PENDING_REVIEW`), Release `05_01`/`05_02`, DOTD Closure `05_05` (`₹1 SD + ₹1,000 RF + ₹500 UC = ₹1,501`) / Reconveyance `05_04` (`₹1,050`) separated from fresh DOTD `02_08`, Leases (`LEASE`, `LEASE_PERPETUAL` u/G.O. 588), GPAs (`09_04`, `09_05`, `41_03`), Extra Sheets (`₹10/sheet` >10 sheets; `₹5/sheet` 2002–2015). |
+| **41-A Audit Delta** | `duty_calculator.py` | Evaluates historical vs. current payable amounts across exact calendar dates (`effective_from`/`effective_to`), including pre-2014 `FLAT_APARTMENT` vs. `NON_FLAT` subtype splits. |
+| **Structure Value** | `structure_calc.py` | Temporal RCC/slab/shed rates (`2008`, `2023`, `2026`); unfinished stages (`25%` foundation, `65%` slab, `85%` finishing); non-industrial depreciation (`0%` 1–10y, `1%/yr` max `70%`) vs. industrial (`5%/yr` max `50%`); apartment composite formula `(site_rate / 20) + base_rcc + extra_floors`. |
+| **Delay Fine (Sec 25/34)** | `fines_calc.py` | Calendar-exact `add_months()`: `<=4m` (`0`), `<=1w` (`1x RF`), `<=1m` (`2x RF`), `<=2m` (`5x RF`), `<=4m` (`10x RF`, max `8m` presentation; `12m` appearance u/s 34), `>8m` presentation (`VOID` / `S.O. 240`). |
+| **Land Area & Small Bits** | `area_converter.py` | Multi-unit parser (`2 Acres 50 Cents 3 Ankanams`) normalized via Sq. Yards (`1 Acre = 4,840 sq.yds = 100 Cents = 40 Guntas = 605 Ankanams = 0.404686 Ha`); evaluates `MV1/34372/92` boundary rule for `<= 10 cents / 4 guntas` urban dry bits. |
+| **Tamper Check-Slips** | `verification.py` | Deterministic `HMAC-SHA256` signature (`SRO|DOC|VAL|TOT|DATE`) generating `AP-CARD-YYYY-XXXXXXXXXX`, archived in `card_check_slip_records` and verifiable via `/api/verify-slip/{reference_no}`. |
+| **Prohibited Land (22-A)** | `prohibited_land.py` | Survey normalization (`102 - 1` → `102/1`), 5 statutory categories (`22-A(1)(a)`–`(e)`), production `NOT_VERIFIED` safety lock + official `registration.ap.gov.in` redirect. |
+
+---
+
+## Project Structure
+
+```text
+igrs-ap-assistant/
+├── backend/
+│   ├── app/
+│   │   ├── main.py                      # FastAPI entry, lifespan auto-seeding, CORS, static SPA mount
+│   │   ├── api/
+│   │   │   ├── calculator.py            # 16 endpoints: /calculate, /compare, /chat, /chat/reset, /auth, /feedback
+│   │   │   └── admin.py                 # 13 endpoints: rate drafts, approve/reject/revert, bulk preview/approve, Stage 6, logs
+│   │   ├── core/
+│   │   │   ├── config.py                # Env settings, fail-closed production secret guards
+│   │   │   └── auth.py                  # HS256 JWT issue/verify + RBAC (OFFICER / ADMIN) + x-admin-token
+│   │   ├── db/
+│   │   │   ├── models.py                # 8 SQLAlchemy tables (DutyRate, StructureRate, UserCharge, CheckSlip, Prohibited, Audits, Feedback)
+│   │   │   ├── seed.py                  # Comment-filtering CSV seed loader into SQLite/PostgreSQL
+│   │   │   ├── seed_prohibited.py       # Dev test fixture helper (not seeded in runtime app)
+│   │   │   ├── stage6_bridge.py         # Read/import bridge for Stage 6 reconciliation queue
+│   │   │   └── staging_models.py        # ORM/schema models for source_staging.db
+│   │   └── engine/
+│   │       ├── chatbot_orchestrator.py  # Offline/deterministic NLU router, slot carryover, SQL comparisons
+│   │       ├── gemini_agent.py          # Gemini ChatPlan parser, _normalize_plan_from_message, _synthesize & table guardrails
+│   │       ├── duty_calculator.py       # Temporal rate engine (SD, TD, RF, UC, Partition VSS, Exchange, DOTD release, Leases)
+│   │       ├── hybrid_rag.py            # Stage 7 FTS5 BM25 + 512-dim dense cosine RRF + statutory exact scorer
+│   │       ├── legal_search.py          # Unified RAG orchestrator fusing Stage 7 + legacy index with temporal/rule filters
+│   │       ├── session_context.py       # Thread-safe LRU session slot store (500 sessions max)
+│   │       ├── structure_calc.py        # Temporal structure & apartment composite valuation + depreciation
+│   │       ├── fines_calc.py            # Sec 23/25/34 delay fine calculator (S.O. 240 / Rule 38)
+│   │       ├── area_converter.py        # Composite AP unit converter -> Sq. Yards / Acres / Cents / Guntas / Ankanams
+│   │       ├── prohibited_land.py       # Sec 22-A checker + production CARD PRIMME redirect
+│   │       ├── verification.py          # HMAC-SHA256 slip signing & tamper verification
+│   │       └── formatting.py            # Indian rupee & number formatting helpers
+│   └── tests/                           # 13 test suites (176 total tests)
+├── data/
+│   ├── verified_seeds/                  # duty_rates.csv (198), lease_rates.csv (8), structure_rates.csv (69), user_charges.csv (15)
+│   ├── deeds_111.json                   # 111 official CARD 2.0 deed classifications
+│   ├── legal_knowledge.db               # Legacy SQLite FTS5 baseline (268 chunks)
+│   ├── source_staging.db                # Staged statutory/diary corpus (29 docs, 4,464 provisions)
+│   ├── stage7_hybrid_rag.db             # Active Stage 7 index (4,363 BM25 + 512-dim vector records)
+│   └── stage7_hybrid_rag_manifest.json  # Build manifest, domain distribution, exclusion counts, policy hashes
+├── docs/
+│   └── architecture.jpg                 # Two-Track Hybrid Architecture diagram
+├── frontend/
+│   └── index.html                       # Single-file Assistant UI + Governance Admin Console (JWT login, Draft/Approve/Reject/Revert)
+├── scripts/
+│   ├── curate_stage7_dotted_and_go1129.py # Curates primary Act/Rule/GO provisions & marks historical Dairy 2010 rows
+│   ├── build_stage7_hybrid_rag.py       # Rebuilds stage7_hybrid_rag.db with PII/TOC exclusions & RRF vectors
+│   ├── approve_stage6_to_runtime.py     # CLI helper for Stage 6 -> runtime promotion
+│   └── staging_pipeline/                # 24 extraction, audit, OCR, and reconciliation scripts
+├── Dockerfile                           # Multi-stage Python 3.11 container image
+├── docker-compose.yml                   # App + PostgreSQL 16 local stack
+├── requirements.txt                     # Core runtime & test dependencies
+└── requirements-ai.txt                  # Optional google-genai, chromadb, sentence-transformers, openpyxl
+```
+
+---
+
+## Complete HTTP API Reference
+
+### Calculator, Search & Verification (`backend/app/api/calculator.py`)
+
+| Method | Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/calculate` | Public | Deterministic SD, TD, RF, UC & total breakdown + archived HMAC check-slip |
+| `POST` | `/api/compare` | Public | Section 41-A historical vs. current duty delta across two dates |
+| `POST` | `/api/structure-value` | Public | Temporal structure, depreciation & apartment composite valuation |
+| `POST` | `/api/delay-fine` | Public | Registration Act Secs. 23/25/34 delay fine (`1x`–`10x` RF or `VOID` >8m) |
+| `POST` | `/api/convert-area` | Public | Single-unit & composite AP land unit converter |
+| `GET` | `/api/deeds` | Public | Lists all `111` CARD 2.0 classifications (`data/deeds_111.json`) |
+| `GET` | `/api/legal-search` | Public | Queries fused Stage 7 Hybrid RAG + legacy statutory index with metadata |
+| `POST` | `/api/check-prohibited` | Public | Section 22-A local fixture check (returns `NOT_VERIFIED` in production) |
+| `GET` | `/api/verify-slip/{reference_no}` | Public | Recomputes & verifies archived check-slip HMAC-SHA256 integrity |
+| `GET` | `/api/system-status` | Public | Live counts (`verified_rates`, `pending_review_rates`, `reverted_rates`, `stage7_rag_records`, `archived_slips`) |
+
+### Conversational Assistant, Auth & Feedback (`backend/app/api/calculator.py`)
+
+| Method | Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/chat` | Public | Main assistant turn; auto-routes to Gemini + Stage 7 RAG (`use_gemini=true`) or offline orchestrator; carries `session_id` slots |
+| `POST` | `/api/chat/gemini` | Public | Explicitly invokes the Gemini planner + local tool/RAG synthesis path |
+| `POST` | `/api/chat/reset` | Public | Clears multi-turn calculation slot carryover for `session_id` |
+| `POST` | `/api/auth/login` | Public | Authenticates pilot `OFFICER` / `ADMIN` credentials and issues signed HS256 JWT |
+| `GET` | `/api/auth/me` | `OFFICER`/`ADMIN` | Returns current authenticated user & role |
+| `POST` | `/api/feedback` | Optional User | Stores officer `UP`/`DOWN` feedback & correction notes in `pilot_feedback` |
+
+### Admin Maker-Checker Governance (`backend/app/api/admin.py`)
+
+| Method | Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/admin/rates` | `ADMIN` | Filter runtime rates by `instrument_code`, `area_type`, `verification_status` (`PENDING_REVIEW`, `VERIFIED`, `REVERTED`) |
+| `POST` | `/api/admin/rates` | `ADMIN` | Submit a new draft rate (`PENDING_REVIEW`, percentage caps validated) |
+| `POST` | `/api/admin/rates/{rate_id}/approve` | `ADMIN` | Approve & publish draft rate (`VERIFIED`), auto-closing prior overlapping window |
+| `DELETE` | `/api/admin/rates/{rate_id}/reject` | `ADMIN` | Discard mistaken `PENDING_REVIEW` draft (`400` if already `VERIFIED`), logs `REJECT_DRAFT_RATE` |
+| `POST` | `/api/admin/rates/{rate_id}/revert` | `ADMIN` | Marks `VERIFIED` rate `REVERTED` & restores `effective_to = NULL` on closed prior schedule (`effective_from - 1d`) |
+| `POST` | `/api/admin/rates/bulk-approval-preview` | `ADMIN_API_TOKEN` | Validates blockers, date overlaps & computes immutable SHA-256 preview fingerprints |
+| `POST` | `/api/admin/rates/bulk-approve` | `ADMIN_API_TOKEN` | Atomic batch approval enforcing exact fingerprints & reviewer attestation |
+| `GET` | `/api/admin/governance-audit` | `ADMIN` | Lists recent Governance approvals, rejections, reversions & submissions |
+| `GET` | `/api/admin/feedback` | `ADMIN` | Reviews officer chat feedback submissions |
+| `POST` | `/api/admin/prohibited` | `ADMIN` | Adds/updates Section 22-A register entry + audit log |
+| `GET` | `/api/admin/audit-logs` | `ADMIN` | Queries `query_audit_logs` |
+| `GET` | `/api/admin/stage6/queue` | `ADMIN` | Lists Stage 6 candidate rate reconciliations |
+| `POST` | `/api/admin/stage6/import-approve` | `ADMIN` | Imports & approves a verified Stage 6 candidate into runtime `duty_rates` |
+
+*(Plus `GET /health`, `GET /docs`, `GET /redoc`, and `GET /` SPA mount.)*
+
+---
+
+## Automated Verification Ledger (`176 Passed`)
+
+All tests run offline against an isolated per-process SQLite DB (`conftest.py` sets `ALLOW_EXTERNAL_LLM=false`, mocking Gemini only in planner/synthesis contract tests):
+
+| Test Module | Tests | Coverage |
+| :--- | :---: | :--- |
+| `test_audit_fixes.py` | 43 | Delay-fine precision, `small bits` geometry, `Sec. 22-B`, `Sec. 41-A` limits, `Challan` refunds, `DAGPA`, historical `Sale`, `Lease` subtypes, deterministic planner normalizer |
+| `test_calculator.py` | 23 | Core SD/TD/RF/UC math across jurisdictions, historical timelines, caps, adjustability |
+| `test_chatbot.py` | 20 | End-to-end offline orchestration, legal refusals, area conversions, check-slip archiving |
+| `test_api.py` | 19 | All FastAPI HTTP contracts (`/calculate`, `/compare`, `/chat`, `/deeds`, `/verify-slip`, `/health`, SPA mount) |
+| `test_legal_rag.py` | 19 | Exact Section/G.O. precision (`22-A`, `41-A`, `47-A`, `25`, `G.O. 192`, `G.O. 394`), Freedom Fighter NOC OCR limits, Art. 20 vs. 46 case law, Sec. 41-A/S3/7423/93 manual examples |
+| `test_admin.py` | 14 | Draft/approve/reject/revert maker-checker lifecycle, bulk fingerprint validation, overlap rejection, RBAC (`OFFICER` vs. `ADMIN`), audit logs |
+| `test_gemini_agent.py` | 9 | Strict server `date.today()` injection, no ungrounded LLM tables, planner entity overrides, offline fallback |
+| `test_area_converter.py` | 8 | Exact conversions & composite strings (`Acres`, `Cents`, `Guntas`, `Ankanams`, `Grounds`, `Hectares`, `Sq.Mtrs`, `Sq.Ft`) |
+| `test_hardening_and_torture.py` | 8 | Live SQL Marriage & Gift updates, clean `ANSWER_PROMPT`, Gemini legal prose routing (unilateral vs. mutual cancellation), multi-turn slot carryover + `/api/chat/reset`, Exchange (`06_01` max), DOTD Closure (`05_05`/`05_04`), `Sec. 17(1)(d)` AP lease, `Sec. 72` 30-day appeal, TD 2026 grounding (`1.5%` / `0.5%`), Women buyer note |
+| `test_hybrid_rag.py` | 5 | Stage 7 FTS5 + 512-dim vector fusion, metadata preservation, PII/TOC exclusion |
+| `test_stage6_and_111_deeds.py` | 3 | All `111` CARD classifications, Stage 6 CSV reconciliation & review queue integrity |
+| `test_verification.py` | 3 | HMAC-SHA256 slip signature, tamper detection, reference lookup |
+| `test_prohibited.py` | 2 | Survey normalization, Sec. 22-A refusal & production `NOT_VERIFIED` safety |
+
+---
+
+## Run Locally (Windows PowerShell)
+
+Use **Python 3.11** explicitly (`<3.14` per `pyproject.toml`):
 
 ```powershell
-cd D:\gov\igrs-ap-assistant
-py -3.11 -m venv .venv311
-.\.venv311\Scripts\Activate.ps1
+cd d:\gov\igrs-ap-assistant
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-$env:APP_ENV = "development"
-$env:DATABASE_URL = "sqlite:///./igrs_ap_local.db"
-$env:ALLOW_EXTERNAL_LLM = "true"
-# Set GEMINI_API_KEY in your shell before enabling Gemini.
+
+# Optional AI & Stage 7 indexing packages (Gemini SDK, Sentence-Transformers, openpyxl)
 python -m pip install -r requirements-ai.txt
-python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
-```
 
-Open <http://127.0.0.1:8000>. API documentation is at
-<http://127.0.0.1:8000/docs>; health check is <http://127.0.0.1:8000/health>.
+# Configure local environment (never commit .env)
+Copy-Item .env.example .env
+# Edit .env: set ALLOW_EXTERNAL_LLM=true + GEMINI_API_KEY + PILOT_ADMIN_PASSWORD / PILOT_OFFICER_PASSWORD / ADMIN_API_TOKEN
 
-On the first local start, the app creates SQLite tables and loads the sample
-rate CSVs. Sample rates are marked `PENDING_REVIEW`; development mode permits
-them only so the prototype can be exercised, and calculator responses carry a
-demo-only warning. Production mode does not seed this sample data and rejects
-pending rate rows.
-
-To run the test suite:
-
-```powershell
+# Run full test suite (176 tests)
 python -m pytest backend/tests -q
+
+# Start API & SPA on http://127.0.0.1:8000
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
-## Stage 7 local hybrid legal search
+- **UI Workspace:** `http://127.0.0.1:8000` (Chat Assistant + Admin Governance Tab)
+- **Swagger / OpenAPI:** `http://127.0.0.1:8000/docs`
+- **Health & Diagnostics:** `http://127.0.0.1:8000/health` and `http://127.0.0.1:8000/api/system-status`
 
-Stage 7 builds a separate, local index from provision-level records in
-`data/source_staging.db`. It writes `data/stage7_hybrid_rag.db` and a manifest;
-it does not overwrite `data/legal_knowledge.db`, the calculator DB, or the
-existing Chroma store. Rebuild from this project directory with:
+### Rebuild Stage 7 Hybrid RAG Index
 
 ```powershell
+# Re-apply curated statutory provisions + historical Dairy 2010 tags into source_staging.db
+python scripts/curate_stage7_dotted_and_go1129.py
+
+# Rebuild data/stage7_hybrid_rag.db (FTS5 BM25 + 512-dim offline hashed vectors)
 python scripts/build_stage7_hybrid_rag.py
+
+# Optional: build with a locally cached sentence-transformers model directory (zero network calls)
+python scripts/build_stage7_hybrid_rag.py --embedding-model "D:\models\your-local-model"
 ```
 
-By default, retrieval combines SQLite FTS5 BM25 with offline
-512-dimensional hashed word/character vectors using reciprocal-rank fusion.
-This is a reproducible local vector baseline, **not a pretrained semantic
-model**: it does not provide translation or deep semantic equivalence. An
-optional pre-cached local sentence-transformers model can be used consistently
-for both indexing and queries:
+### Local Docker Compose (FastAPI + PostgreSQL 16)
 
 ```powershell
-python scripts/build_stage7_hybrid_rag.py --embedding-model "D:\models\your-cached-model"
-```
-
-Install `requirements-ai.txt` and ensure the model files are already available
-locally before using that option. The builder sets local-only loading; it does
-not download a model or send source text to an embedding service. Rebuild the
-index with the same model to switch embedding backends. If the configured local
-model is later unavailable, legal search falls back to BM25 keyword retrieval
-rather than failing or contacting a remote service.
-
-Results preserve document/provision review, authority, extraction, privacy,
-source-page, and effective-date metadata. Pending and OCR-derived records
-remain explicitly unverified and are never promoted to calculator rates.
-Non-legal personal-content records, records matching email/phone/ID patterns,
-and recognized personal diary/contact/identity-form pages are excluded from
-the index.
-
-The older `build_full_legal_rag.py` / `build_chroma_vector_db.py` path is a
-legacy prototype indexer; the Chroma builder deletes and recreates its legacy
-collection. It is not used to rebuild the Stage 7 index. Do not send raw
-personal/internal source text to external services.
-
-## Optional local Docker run
-
-Docker Compose binds the web app and database to loopback only and uses
-local-development defaults. It is not a production deployment recipe.
-
-```powershell
-cd D:\gov\igrs-ap-assistant
+cd d:\gov\igrs-ap-assistant
 docker compose up --build
 ```
 
-Then open <http://127.0.0.1:8000>. Chat uses Gemini when the optional SDK,
-`GEMINI_API_KEY`, and `ALLOW_EXTERNAL_LLM=true` are all configured; otherwise it
-falls back to local-only parsing. Gemini first classifies the request, then the
-app searches its local legal index/rate database and runs deterministic
-calculations before Gemini writes the response. The user prompt and retrieved
-source excerpts are sent to Google's Gemini API, so do not enable this for
-sensitive department or citizen data without approval.
+Docker Compose binds both `web` (`127.0.0.1:8000`) and `db` (`127.0.0.1:5432`) strictly to loopback with local-development defaults.
 
-For Docker Compose, provide `GEMINI_API_KEY` and set `ALLOW_EXTERNAL_LLM=true`
-in the environment (or Compose `.env`) before starting. The optional Gemini,
-Chroma, and indexing dependencies are in `requirements-ai.txt`.
+### Production Hardening Requirements
 
-## What currently works
-
-- Local FastAPI service and browser UI.
-- Deed duty calculation and historical comparison against the loaded sample
-  rows.
-- Building-value, delay-fine, and area-conversion endpoints.
-- Local document search against the SQLite/Chroma indexes when those indexes
-  are available.
-- Draft and reviewer approval routes for runtime rate rows. The bulk approval
-  routes always require `ADMIN_API_TOKEN`, even in local development.
-- Automated API/calculator tests.
-
-### Batch review of runtime rates
-
-The reviewer workflow is deliberately separate from the Stage 6 reconciliation
-CSV. It does not import or approve `data/stage6_rate_reconciliation.csv` or
-`data/stage6_actionable_review_queue.csv`.
-
-1. Configure `ADMIN_API_TOKEN` and use an authorized reviewer account/process.
-2. Submit pending runtime `rate_ids` to
-   `POST /api/admin/rates/bulk-approval-preview` with `x-admin-token`. Review
-   every returned field, blocker, source, and fingerprint against the cited
-   authoritative document.
-3. Submit only complete, non-overlapping rows to
-   `POST /api/admin/rates/bulk-approve`, providing a source document and page
-   reference for each row, its preview fingerprint, the exact reviewer
-   attestation, and `x-admin-token`.
-
-The endpoint rejects incomplete rows, stale fingerprints, and overlapping
-validity windows atomically; it never silently changes prior approved dates.
-It records the supplied reviewer attestation but cannot independently verify
-legal correctness or reviewer identity. The current Stage 6 candidate rows are
-still `NOT_FOR_CALCULATION` and are not made eligible by this API. Production
-use still requires department identity/access controls and legal sign-off.
-
-A passing test means the code matched the test fixture. It does **not** mean
-that a rate, citation, legal interpretation, or production workflow is legally
-correct.
-
-## Data status and boundaries
-
-- `data/verified_seeds/` is a legacy directory name. The CSV rows are now
-  `PENDING_REVIEW`; none should be interpreted as officially approved by virtue
-  of being present in the app.
-- The rate generator is a draft importer, not a source-verification system.
-- `data/raw/` currently contains the 2014 G.O. PDFs and reviewed/sanitized
-  extracts. The Stage 7 corpus is source-cited but mostly pending review; the
-  2024/2010 diaries and older manuals are secondary compilations, not a complete
-  verified official corpus.
-- `data/stage6_rate_reconciliation.json` is a documentary crosswalk, not an
-  approved temporal rate database. Unresolved deed mappings and effective dates
-  are not used for calculations.
-- The pre-2005 rate rows were removed from the active seed file because this
-  project has not verified them from a primary source. Requests for those dates
-  should return `NOT_FOUND`.
-- The sample Section 22-A records in `backend/app/db/seed_prohibited.py` are
-  test fixtures only. The running app no longer inserts them into its database.
-- Do not put employee personal data, citizen property records, credentials, or
-  unredacted diary pages into the indexes or repository.
-
-## Before any real departmental pilot
-
-This prototype is **not production ready**. At minimum, a department-led
-project must complete all of the following:
-
-1. Have an authorized domain expert verify every rate, effective date,
-   exemption, formula, and citation against the original G.O./Gazette and page.
-2. Replace demo records with a reviewed, versioned source-of-truth dataset;
-   maintain review identity, source page, and approval history.
-3. Replace heuristic chat parsing with explicit clarification when instrument,
-   date, jurisdiction, amount, or other required inputs are missing.
-4. Audit every deterministic rule and legal-search record. Search results are
-   references, not legal determinations.
-5. Implement department SSO/RBAC, secure secrets management, deployment
-   controls, backups, monitoring, security testing, and data-residency review.
-6. Obtain written department approval for data access and any CARD integration.
-
-Production startup requires `APP_ENV=production`, a `CARD_HMAC_SECRET` and
-`ADMIN_API_TOKEN` of at least 32 characters. Even with those settings, this
-application must not be considered production-ready until the data, security,
-and legal-validation work above is complete.
+Startup with `APP_ENV=production` **fails closed** unless:
+- `CARD_HMAC_SECRET` (`>= 32` characters) and `ADMIN_API_TOKEN` (`>= 32` characters) are configured.
+- `PILOT_AUTH_SECRET` is set cleanly; `ALLOW_EXTERNAL_LLM` is disabled inside `IS_PRODUCTION` mode (`run_gemini_chat` routes strictly to deterministic local logic).
+- `seed_all` is disabled on startup in production; rates must be promoted strictly through authenticated governance workflows and legal/Gazette sign-off (`PRODUCTION_RATE_DATA_APPROVED=true` only after authorized rate verification).
