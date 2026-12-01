@@ -737,7 +737,7 @@ _FAMILY_REL_RE = re.compile(
     r"brother|brothers|bro|sister|sisters|sis|grandson|granddaughter|"
     r"grandfather|grandmother|brother'?s\s+wife|sister-?in-?law|"
     r"brother-?in-?law|father-?in-?law|mother-?in-?law|son-?in-?law|"
-    r"daughter-?in-?law|family|children|child|parents|relative|relatives|"
+    r"daughter-?in-?law|family|children|child|parents|(?<!non-)(?<!non\s)(?:relative|relatives)|"
     r"ancestral|co-?parcener|co-?parceners)\b",
     re.IGNORECASE,
 )
@@ -747,10 +747,82 @@ _SEC56_RELATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_RELATIVE_GIFT_RE = re.compile(
-    r"\b(?:non[-\s]?relatives?|friends?|strangers?|unrelated|others?)\b",
+    r"\b(?:non[-\s]?relatives?|friends?|strangers?|unrelated|outsiders?|others?)\b",
     re.IGNORECASE,
 )
 _GIFT_ALL_CODES = ("03_01", "03_05", "03_06", "03_07")
+
+_WILL_NOUN_RE = re.compile(
+    r"\b(?:"
+    r"will\s+(?:deed|registration|document|cancellation|revocation)"
+    r"|register(?:ing|ed)?\s+(?:a\s+|the\s+|my\s+)?will"
+    r"|registration\s+of\s+(?:a\s+|the\s+|my\s+)?will"
+    r"|execute\s+(?:a\s+|the\s+|my\s+)?will"
+    r"|cancellation\s+of\s+(?:a\s+|the\s+)?will"
+    r"|revocation\s+of\s+(?:a\s+|the\s+)?will"
+    r"|last\s+will|testament|testamentary|codicil"
+    r"|(?:a|the|my|his|her|their)\s+will(?!\s+(?:be|have|get|pay|cost|apply|attract|depend|need|also))"
+    r")\b",
+    re.IGNORECASE,
+)
+_WITHOUT_WILL_RE = re.compile(r"\b(?:without\s+(?:a\s+)?will|no\s+will)\b", re.IGNORECASE)
+
+
+def _detect_will_code(message: str) -> Optional[str]:
+    """Detect explicit Will/Codicil testamentary deed queries without matching auxiliary 'will'."""
+    t = message.lower()
+    if any(k in t for k in ("rule 61", "rule 71")):
+        return None
+    if _WITHOUT_WILL_RE.search(t) or not _WILL_NOUN_RE.search(t):
+        return None
+    if "codicil" in t:
+        return "20_03"
+    if any(k in t for k in ("cancel", "cancellation", "revoke", "revocation")):
+        return "20_02"
+    return "20_01"
+
+
+def _mortgage_codes_for_message(message: str) -> list[str]:
+    """Return both 02_01 & 02_02 when comparing mortgage with vs without possession."""
+    t = message.lower()
+    has_with = bool(re.search(r"\bwith\s+possession\b", t))
+    has_without = bool(re.search(r"\bwithout\s+possession\b", t))
+    if (has_with and has_without) or (
+        not has_with
+        and not has_without
+        and any(k in t for k in ("vs", "versus", "compare", "difference", "both", "types", "percentages", "rates"))
+    ):
+        return ["02_01", "02_02"]
+    if has_with and not has_without:
+        return ["02_01"]
+    return ["02_02"]
+
+
+def _is_multi_deed_schedule_query(message: str) -> bool:
+    """Return True only when user asks for a schedule/overview across multiple deed types."""
+    t = message.lower()
+    if any(phrase in t for phrase in (
+        "percentages of deeds", "percentage of deeds", "percentages of all deeds",
+        "percentages of different", "percentages for different", "percentages of various",
+        "rates of deeds", "rate of deeds", "rates of all deeds", "rates for all deeds",
+        "list of deeds", "different deeds", "various deeds", "major deeds", "major deed",
+        "schedule of deeds", "schedule of rates", "duty schedule", "rate schedule",
+        "deeds of year", "deeds in year", "rates for 20 deeds", "different 20 deeds",
+        "20 deeds", "10 deeds", "fees of deeds", "all deed rates",
+        "deeds percentages", "deeds rates",
+    )):
+        return True
+    if re.search(
+        r"\b(?:\d+\s+|all\s+|major\s+|common\s+|standard\s+|different\s+|various\s+|list(?:\s+of)?\s+)(?:deeds?|instruments?|classifications?)\b.{0,25}\b(?:rates?|percentages?|percent|dut(?:y|ies)|fees?)\b",
+        t,
+    ):
+        return True
+    if re.search(
+        r"\b(?:rates?|percentages?|percent|schedule|list)\b.{0,25}\b(?:for|of)\b.{0,15}\b(?:deeds|instruments|classifications)\b",
+        t,
+    ):
+        return True
+    return False
 
 _AREA_DISPLAY_LABELS = {
     "GRAM_PANCHAYAT": "Gram Panchayat",
@@ -791,14 +863,23 @@ def _filter_relative_gift_codes(
     message: str,
     supported: Optional[list[str]] = None,
 ) -> list[str]:
-    """Restrict SQL gift-code lookups to 03_05/03_06 when an explicit Sec. 56(2) relative is named."""
+    """Filter gift SQL codes strictly to relative (03_05/03_06) or non-relative (03_01/03_07) rows."""
     if not any(c in _GIFT_ALL_CODES for c in codes):
         return codes
-    if not _SEC56_RELATIVE_RE.search(message) or _NON_RELATIVE_GIFT_RE.search(message):
-        return codes
-    rel_codes = _gift_area_codes(message, supported)
+    has_nonrel = bool(_NON_RELATIVE_GIFT_RE.search(message))
+    has_sec56_rel = bool(_SEC56_RELATIVE_RE.search(message))
+    has_rel_word = bool(re.search(r"(?<!non-)(?<!non\s)\b(?:relative|relatives|family)\b", message, re.IGNORECASE))
     non_gift = [c for c in codes if c not in _GIFT_ALL_CODES]
-    return list(dict.fromkeys([*rel_codes, *non_gift]))
+
+    if has_sec56_rel and not has_nonrel:
+        rel_codes = _gift_area_codes(message, supported)
+        return list(dict.fromkeys([*rel_codes, *non_gift]))
+    if has_nonrel and not has_sec56_rel and not has_rel_word:
+        nonrel_codes = ["03_01", "03_07"]
+        if supported is not None:
+            nonrel_codes = [c for c in nonrel_codes if c in supported]
+        return list(dict.fromkeys([*nonrel_codes, *non_gift]))
+    return codes
 
 
 def _asks_rule_and_percentages(message: str) -> bool:
@@ -995,18 +1076,23 @@ def detect_deed_code(text: str) -> tuple[str, str]:
             return "05_05", "DOTD_RELEASE"
         return "05_09", "05_09"
 
-    # 3. Family transfer heuristics (skip when explicitly a purchase/sale deed for wife/woman buyer)
-    is_family = bool(_FAMILY_REL_RE.search(t))
+    will_code = _detect_will_code(text)
+    if will_code:
+        return will_code, will_code
+
+    # 3. Family transfer heuristics (skip when explicitly a purchase/sale deed or non-relative gift)
+    has_nonrel_gift = bool(_NON_RELATIVE_GIFT_RE.search(t))
+    is_family = bool(_FAMILY_REL_RE.search(t)) and not has_nonrel_gift
     is_sale_purchase = any(s in t for s in ("sale deed", "buy", "buying", "purchas", "buyer", "konnanu", "konna", "konugolu", "ammanu")) and not any(g in t for g in ("gift", "settle"))
     is_giving = any(g in t for g in ["giving", "give", "gift", "gifting", "settle", "settling", "transfer", "transferring", "hand over", "handing over", "bequeath"])
     is_panchayat = any(k in t for k in ["village panchayat", "gram panchayat", "panchayat", "village", "rural"]) or bool(re.search(r"\bgp\b", t))
 
-    if not is_sale_purchase and ((is_giving and is_family) or "gift to" in t or "settle on" in t) and not is_gpa_instrument:
+    if not is_sale_purchase and not has_nonrel_gift and ((is_giving and is_family) or "gift to" in t or "settle on" in t) and not is_gpa_instrument:
         if is_panchayat:
             return "03_05", "GIFT_RELATIVE"
         return "03_06", "GIFT_RELATIVE"
     if "gift" in t and not is_gpa_instrument:
-        if re.search(r"\b(?:others?|non-relative|friend)\b", t):
+        if has_nonrel_gift:
             return "03_07", "GIFT_OTHER"
         if is_panchayat:
             return "03_05", "GIFT_RELATIVE"
@@ -1104,7 +1190,7 @@ def _is_standalone_user_charge_query(text: str, t_lower: Optional[str] = None) -
         return False
     if parse_rupee_amount(text) > Decimal("0") or parse_monthly_rent(text) > Decimal("0") or parse_total_rent(text) > Decimal("0"):
         return False
-    if re.search(r"\b(?:stamp\s+duty|transfer\s+duty|registration\s+fee|reg\.?\s*fee|sd|td|rf|duty)\b", t):
+    if re.search(r"\b(?:stamp\s+dut(?:y|ies)|transfer\s+dut(?:y|ies)|registration\s+fee|reg\.?\s*fee|sd|td|rf|dut(?:y|ies)|rates?|percentages?)\b", t):
         return False
     if any(excl in t for excl in ("challan", "refund", "marriage", "41-a", "41a", "aadhaar", "aadhar", "delay", "time barred")):
         return False
@@ -1113,6 +1199,8 @@ def _is_standalone_user_charge_query(text: str, t_lower: Optional[str] = None) -
 
 def _explicit_deed_or_topic_mentioned(t_lower: str) -> bool:
     """Return True when the user explicitly names a deed type, new transaction, or distinct tool topic."""
+    if _detect_will_code(t_lower) is not None:
+        return True
     deed_cues = (
         "sale deed", "gift", "settlement", "partition", "mortgage", "deposit of title", "dotd", "modt",
         "release", "exchange", "lease", "rent agreement", "rental agreement", "tenancy", "agpa", "dagpa",
@@ -1368,18 +1456,7 @@ def _process_chat_message_impl(
         return followup_resp
 
     # Authoritative schedule across key AP instruments backed by runtime DutyRate rows
-    is_schedule_query = (
-        any(phrase in t_lower for phrase in [
-            "percentages of", "percentage of", "rates of", "list of deeds", "different deeds",
-            "various deeds", "schedule of deeds", "schedule of rates", "duty percentages",
-            "rate schedule", "tax percentages", "fees of deeds", "rates for 20 deeds",
-            "different 20 deeds", "20 deeds", "deeds of year", "deeds in year",
-            "duty rates for", "what are the percentages", "percentages for different"
-        ]) or (
-            any(k in t_lower for k in ["percentage", "percentages", "rates schedule", "duty schedule"])
-            and any(d in t_lower for d in ["deeds", "instruments", "classifications"])
-        )
-    )
+    is_schedule_query = _is_multi_deed_schedule_query(text)
     if is_schedule_query and not _is_structure_valuation_query(t_lower):
         schedule_specs = [
             ("01_01", "MUNICIPAL_CORP", "Sale Deed"),
@@ -1400,7 +1477,8 @@ def _process_chat_message_impl(
             ("04_01", "ALL", "Partition among Others (VSS)"),
             ("05_01", "ALL", "Release among Family / Co-parceners"),
             ("06_01", "ALL", "Exchange of Property"),
-            ("07_01", "ALL", "Lease Deed (Short Term)"),
+            ("LEASE", "ALL", "Lease Deed (< 1 yr / Duration Slab)"),
+            ("20_01", "ALL", "Will Registration (Book 3)"),
             ("09_04", "ALL", "Power to Sell Immovable Property (Book-I)"),
             ("09_05", "ALL", "GPA in favour of Family Members"),
             ("08_03", "ALL", "Cancellation Deed"),
@@ -1422,18 +1500,28 @@ def _process_chat_message_impl(
                     or_(DutyRate.effective_to.is_(None), DutyRate.effective_to >= lookup_date),
                     DutyRate.verification_status.in_(["VERIFIED", "PENDING_REVIEW"]),
                 )
-                .order_by((DutyRate.area_type == sarea).desc())
+                .order_by((DutyRate.area_type == sarea).desc(), DutyRate.duration_min_months.asc().nullslast())
                 .first()
             )
             if not row:
                 continue
             sd = f"{row.stamp_duty_value}%" if row.stamp_duty_type == "PERCENT" else format_inr(row.stamp_duty_value, 0)
             td = f"{row.transfer_duty_pct or 0}%"
-            rf = f"{row.reg_fee_value}%" if row.reg_fee_type == "PERCENT" else format_inr(row.reg_fee_value, 0)
+            if row.reg_fee_type == "FIXED":
+                rf = format_inr(row.reg_fee_value, 0)
+            elif (
+                Decimal(str(row.reg_fee_value or 0)) == Decimal("0")
+                and row.reg_fee_min is not None
+                and row.reg_fee_max is not None
+                and Decimal(str(row.reg_fee_min)) == Decimal(str(row.reg_fee_max)) > Decimal("0")
+            ):
+                rf = f"Fixed {format_inr(row.reg_fee_min, 0)}"
+            else:
+                rf = f"{row.reg_fee_value}%"
             cap_bits = []
-            if row.reg_fee_min and row.reg_fee_min > 0:
+            if row.reg_fee_min and row.reg_fee_min > 0 and not rf.startswith("Fixed"):
                 cap_bits.append(f"Min {format_inr(row.reg_fee_min, 0)}")
-            if row.reg_fee_max and row.reg_fee_max > 0:
+            if row.reg_fee_max and row.reg_fee_max > 0 and not rf.startswith("Fixed"):
                 cap_bits.append(f"Max {format_inr(row.reg_fee_max, 0)}")
             adj_pct = Decimal(str(getattr(row, "adjustable_sd_pct", None) or 0))
             if adj_pct > 0:
@@ -2222,12 +2310,12 @@ def _process_chat_message_impl(
         "deed", "lease", "rent agreement", "rental agreement", "agpa", "dagpa", "adoption", "affidavit", "buy", "buying",
         "sell", "selling", "purchasing", "purchase", "development", "agreement",
         "gpa", "power of attorney", "release", "exchange", "konnanu", "konna", "konugolu", "ammanu",
-    ]) or has_family_transfer or has_partition_split or has_dagpa_builder
+    ]) or has_family_transfer or has_partition_split or has_dagpa_builder or (_detect_will_code(text) is not None)
     
     is_tax_intent = any(k in t_lower for k in [
         "what tax", "tax when", "tax on", "tax for", "tax is", "tax it is",
-        "how much tax", "what is the tax", "how much duty", "what is the duty",
-        "duty on", "duty for", "how much fee", "what fee", "calculate", "compute",
+        "how much tax", "what is the tax", "how much duty", "how much stamp duty", "what is the duty",
+        "duty on", "duty for", "how much fee", "how much registration fee", "what fee", "calculate", "compute",
         "charges for", "what are the charges", "total duty", "cost to register",
         "how much cost", "cost of", "how much will it cost", "how much to pay",
         "registration charges", "registration cost", "charges when", "fee when",
@@ -2240,6 +2328,7 @@ def _process_chat_message_impl(
         is_tax_intent
         or (has_amount and has_deed_term)
         or (detect_deed_code(text)[1] in {"DOTD_RELEASE", "RECONVEYANCE"})
+        or (_detect_will_code(text) is not None and any(k in t_lower for k in ("duty", "fee", "cost", "charge", "charges", "rate", "rates", "percentage", "percentages", "pay", "how much")))
         or (detect_deed_code(text)[1] == "LEASE" and (parse_monthly_rent(text) > Decimal("0") or parse_total_rent(text) > Decimal("0")) and parse_lease_months(text) is not None)
         or (has_dagpa_builder and any(k in t_lower for k in ["sd", "rf", "duty", "fee", "cost", "tax", "cap", "adjustable", "percent", "percentage"]))
         or (any(k in t_lower for k in ["duty", "fee", "cost", "tax", "charge", "charges", "pay", "rate", "rates", "cap", "percent", "percentage", "sd", "rf", "td"]) and has_deed_term and not any(q in t_lower for q in ["what are the rules", "is it legal", "can i register", "can registrar", "prohibited", "section 22-a", "section 22a", "article"]))
@@ -3214,6 +3303,9 @@ def _process_chat_message_impl(
         "05_05": "Receipt (R.T.D.M) / DOTD Loan Closure Discharge (Art. 53)",
         "05_09": "Release of Mortgage Right (Art. 46)",
         "06_01": "Exchange of Property (Art. 27)",
+        "20_01": "Will (Book 3)",
+        "20_02": "Cancellation of Will (Book 3)",
+        "20_03": "Codicil to Will (Book 3)",
     }
     deed_title = DEED_FRIENDLY_TITLES.get(code, alias)
 
@@ -3251,7 +3343,7 @@ def _process_chat_message_impl(
     else:
         adj_note = ""
 
-    is_fixed_discharge = code in {"05_04", "05_05"}
+    is_fixed_discharge = code in {"05_04", "05_05", "20_01", "20_02", "20_03"}
     if user_provided_amount or is_fixed_discharge:
         adj_rows = ""
         if breakdown.adjustable_sd_pct > 0:
@@ -3276,9 +3368,13 @@ def _process_chat_message_impl(
             comp_lead = ""
 
         basis_phrase = (
-            "Fixed Statutory Discharge Fees"
-            if is_fixed_discharge and not user_provided_amount
-            else f"{format_inr(breakdown.chargeable_value)} (`{breakdown.calc_basis_used}`)"
+            "Fixed Statutory Book-3 Will Fees"
+            if code in {"20_01", "20_02", "20_03"} and not user_provided_amount
+            else (
+                "Fixed Statutory Discharge Fees"
+                if is_fixed_discharge and not user_provided_amount
+                else f"{format_inr(breakdown.chargeable_value)} (`{breakdown.calc_basis_used}`)"
+            )
         )
         reply = (
             f"### Fee & Duty Breakdown: {deed_title} (`{code}`)\n\n"
@@ -3304,9 +3400,42 @@ def _process_chat_message_impl(
             and bool(_SEC56_RELATIVE_RE.search(text))
             and not bool(_NON_RELATIVE_GIFT_RE.search(text))
         )
+        is_mortgage_compare = code in {"02_01", "02_02"} and len(_mortgage_codes_for_message(text)) >= 2
         wants_rule_prose = _asks_rule_and_percentages(text)
         rule_block = ""
-        if is_rel_gift_lookup:
+        if is_mortgage_compare:
+            mort_dicts = _active_duty_rate_dicts(session, ["02_01", "02_02"], exec_d)
+            if len(mort_dicts) >= 2:
+                mort_lines = []
+                for rd in mort_dicts:
+                    rf_caps = []
+                    if rd["reg_fee_min"] and Decimal(rd["reg_fee_min"]) > 0:
+                        rf_caps.append(f"min {format_inr(rd['reg_fee_min'], 0)}")
+                    if rd["reg_fee_max"] and Decimal(rd["reg_fee_max"]) > 0:
+                        rf_caps.append(f"max {format_inr(rd['reg_fee_max'], 0)}")
+                    rf_label = f"{rd['reg_fee_value']}%" + (f" ({', '.join(rf_caps)})" if rf_caps else "")
+                    mort_title = DEED_FRIENDLY_TITLES.get(rd["instrument_code"], rd["article"])
+                    mort_lines.append(
+                        f"| `{rd['instrument_code']}` — {rd['article']} ({mort_title}) | {_human_area_label(rd.get('area_type'))} | **{rd['stamp_duty_value']}%** | "
+                        f"**{rd['transfer_duty_pct']}%** | **{rf_label}** | {rd['verification_status']}: SD: {rd['sd_authority']} · RF: {rd['rf_authority']} |"
+                    )
+                mort_by_code = {rd["instrument_code"]: rd for rd in mort_dicts}
+                m_with = mort_by_code.get("02_01", mort_dicts[0])
+                m_without = mort_by_code.get("02_02", mort_dicts[-1])
+                reply = (
+                    f"### Statutory Rate Comparison: Mortgage With vs. Without Possession (`02_01` / `02_02`)\n\n"
+                    f"**Direct Answer:** Under **Article 35 (`G.O.Ms.No. 583, Rev (Regn-I), dt. 30.11.2013`)**, "
+                    f"**Mortgage with Possession (`02_01`)** attracts **{_fmt_pct_short(m_with['stamp_duty_value'])} Stamp Duty** + **{_fmt_pct_short(m_with['transfer_duty_pct'])} Transfer Duty**, "
+                    f"while **Mortgage without Possession (`02_02`)** attracts **{_fmt_pct_short(m_without['stamp_duty_value'])} Stamp Duty** + **{_fmt_pct_short(m_without['transfer_duty_pct'])} Transfer Duty**, "
+                    f"both with **{_fmt_pct_short(m_without['reg_fee_value'])} Registration Fee** (plus **{format_inr(uc_amt)}** Book-III CARD User Charges).\n\n"
+                    f"| Instrument | Jurisdiction | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | Authority |\n"
+                    f"| :--- | :--- | ---: | ---: | :--- | :--- |\n"
+                    + "\n".join(mort_lines)
+                    + f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})\n\n"
+                    + "*Provide the loan/secured amount to compute exact rupees.*"
+                )
+                return ChatResponse(reply=reply, intent="RATE_LOOKUP")
+        elif is_rel_gift_lookup:
             rel_codes = _gift_area_codes(text)
             rel_rate_dicts = _active_duty_rate_dicts(session, rel_codes, exec_d)
             if rel_rate_dicts:

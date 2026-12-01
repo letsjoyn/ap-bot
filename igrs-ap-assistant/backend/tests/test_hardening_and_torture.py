@@ -658,4 +658,94 @@ def test_relative_gift_rate_lookup_filters_out_nonrelative_5pct_and_includes_rul
     assert "03_05" not in g_urb.reply and "03_01" not in g_urb.reply and "03_07" not in g_urb.reply
 
 
+def test_five_routing_edge_cases_will_mortgage_nonrel_gift_broad_pct_and_uc_guard(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    supported = agent._supported_codes(session)
+
+    # 1. Will registration resolves to Book 3 (20_01) while auxiliary "will" stays ignored
+    assert agent._infer_instrument_codes("When i am giving my land to wife what rule will be applicable", supported) == ["03_05", "03_06"]
+    assert agent._infer_instrument_codes("How much stamp duty and registration fee for registering a Will in AP?", supported) == ["20_01"]
+    assert agent._infer_instrument_codes("What is the registration fee for a codicil?", supported) == ["20_03"]
+
+    q_will = "How much stamp duty and registration fee for registering a Will in AP?"
+    w_orch = process_chat_message(session, q_will)
+    assert w_orch.intent == "CALCULATION_OK"
+    assert w_orch.card_slip["instrument_code"] == "20_01"
+    assert Decimal(str(w_orch.card_slip["stamp_duty"])) == Decimal("0")
+    assert Decimal(str(w_orch.card_slip["registration_fee"])) == Decimal("1000")
+    assert Decimal(str(w_orch.card_slip["user_charge"])) == Decimal("100")
+    assert Decimal(str(w_orch.card_slip["total_payable"])) == Decimal("1100")
+
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LEGAL_QUERY"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "Book 3 Will charges summary.")
+    w_gem = run_gemini_chat(session, q_will)
+    assert w_gem.intent == "CALCULATION_OK"
+    assert w_gem.card_slip["instrument_code"] == "20_01"
+    assert Decimal(str(w_gem.card_slip["total_payable"])) == Decimal("1100")
+
+    # 2. Mortgage with vs without possession comparison returns both 02_01 and 02_02 side-by-side
+    q_mort = "What are the percentages for mortgage without possession vs mortgage with possession?"
+    m_orch = process_chat_message(session, q_mort)
+    assert m_orch.intent == "RATE_LOOKUP"
+    assert "02_01" in m_orch.reply and "02_02" in m_orch.reply
+    assert "2.0000%" in m_orch.reply and "0.5000%" in m_orch.reply
+
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="RATE_LOOKUP"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("mortgage comparison stays deterministic"))
+    m_gem = run_gemini_chat(session, q_mort)
+    assert m_gem.intent == "RATE_LOOKUP"
+    assert "02_01" in m_gem.reply and "02_02" in m_gem.reply
+    assert "Mortgage with Possession" in m_gem.reply and "Mortgage without Possession" in m_gem.reply
+
+    # 3. Non-relative gift (friend / non-relative) filters strictly to 5% codes (03_01/03_07) and excludes 03_05/03_06
+    q_nonrel = "If I gift a house to my friend (non-relative), what percentages apply?"
+    nr_orch = process_chat_message(session, q_nonrel)
+    assert nr_orch.intent == "RATE_LOOKUP"
+    assert "03_07" in nr_orch.reply and "5.0000%" in nr_orch.reply
+    assert "03_05" not in nr_orch.reply and "03_06" not in nr_orch.reply
+
+    nr_gem = run_gemini_chat(session, q_nonrel)
+    assert nr_gem.intent == "RATE_LOOKUP"
+    assert ("03_01" in nr_gem.reply or "03_07" in nr_gem.reply) and "5.0000%" in nr_gem.reply
+    assert "03_05" not in nr_gem.reply and "03_06" not in nr_gem.reply
+
+    # 4a. Multi-deed overview returns populated active schedule table including Lease & Will
+    for q_sched in ("Tell 10 deeds percentages", "list major deed rates"):
+        s_orch = process_chat_message(session, q_sched)
+        assert s_orch.intent == "DEED_SCHEDULE"
+        assert "01_01" in s_orch.reply and "LEASE" in s_orch.reply and "20_01" in s_orch.reply
+
+        monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="RATE_LOOKUP"))
+        s_gem = run_gemini_chat(session, q_sched)
+        assert s_gem.intent == "DEED_SCHEDULE"
+        assert "01_01" in s_gem.reply and "LEASE" in s_gem.reply and "20_01" in s_gem.reply
+
+    # 4b. Conceptual query merely containing "percentages" routes to RAG/LLM advisory, never RATE_NOT_FOUND or DEED_SCHEDULE
+    q_concept = "So central government yells the percentages of taxes to people of the AP"
+    c_orch = process_chat_message(session, q_concept)
+    assert c_orch.intent in ("LEGAL_QUERY", "LEGAL_NOT_FOUND")
+    assert c_orch.intent != "DEED_SCHEDULE"
+
+    synth_calls = []
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="RATE_LOOKUP"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: synth_calls.append(args) or "Statutory advisory grounded in RAG.")
+    c_gem = run_gemini_chat(session, q_concept)
+    assert c_gem.intent != "RATE_NOT_FOUND"
+    assert c_gem.intent == "LEGAL_QUERY"
+    assert synth_calls
+
+    # 5. Combined duty + RF + user charges bypasses standalone UC fast-path (both "duty" and plural "fees + user charges")
+    for q_comb in (
+        "sale deed ki duty + RF + user charges separate ga cheppu",
+        "sale deed stamp duties, registration fees and user charges",
+    ):
+        cb_orch = process_chat_message(session, q_comb)
+        assert cb_orch.intent == "RATE_LOOKUP"
+        assert "01_01" in cb_orch.reply and "5.0000%" in cb_orch.reply and "₹500.00" in cb_orch.reply
+
+
+
 

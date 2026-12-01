@@ -26,6 +26,7 @@ from backend.app.core.config import (
 from backend.app.db.models import DutyRate
 from backend.app.engine.chatbot_orchestrator import (
     ChatResponse,
+    _FAMILY_REL_RE,
     _NON_RELATIVE_GIFT_RE,
     _SEC56_RELATIVE_RE,
     _active_duty_rate_dicts,
@@ -33,10 +34,13 @@ from backend.app.engine.chatbot_orchestrator import (
     _asks_rule_and_percentages,
     _build_rate_rule_intro,
     _clean_sro_note,
+    _detect_will_code,
     _filter_relative_gift_codes,
     _has_explicit_area_token,
     _human_area_label,
+    _is_multi_deed_schedule_query,
     _is_standalone_user_charge_query,
+    _mortgage_codes_for_message,
     _requested_fee_component,
     _sanitize_user_reply,
     _small_agri_bit_inputs,
@@ -244,17 +248,6 @@ def _canonical_area(value: Optional[str]) -> Optional[str]:
     return aliases.get(normalized)
 
 
-_FAMILY_REL_RE = re.compile(
-    r"\b(?:son|daughter|father|dad|papa|mother|mom|wife|husband|spouse|"
-    r"brother|brothers|bro|sister|sisters|sis|grandson|granddaughter|"
-    r"grandfather|grandmother|brother'?s\s+wife|sister-?in-?law|"
-    r"brother-?in-?law|father-?in-?law|mother-?in-?law|son-?in-?law|"
-    r"daughter-?in-?law|family|children|child|parents|relative|relatives|"
-    r"ancestral|co-?parcener|co-?parceners)\b",
-    re.IGNORECASE,
-)
-
-
 def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
     text = message.lower()
     # Return empty list for procedural / legal / valuation queries that don't map to a deed code
@@ -286,7 +279,10 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
     ))
     is_sale_purchase = any(s in text for s in ("sale deed", "buy", "buying", "purchas", "buyer", "konnanu", "konna", "konugolu", "ammanu")) and not any(g in text for g in ("gift", "settle"))
 
-    if "exchange" in text:
+    will_code = _detect_will_code(message)
+    if will_code:
+        candidates = [will_code]
+    elif "exchange" in text:
         candidates = ["06_01"]
     elif _dotd_or_mortgage and _closure_terms:
         if "reconvey" in text:
@@ -332,7 +328,7 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
     elif "release" in text:
         candidates = ["05_01", "05_02"] if _FAMILY_REL_RE.search(text) else ["05_02"]
     elif "mortgage" in text:
-        candidates = ["02_01" if "with possession" in text else "02_02"]
+        candidates = _mortgage_codes_for_message(message)
     elif "deposit of title" in text or "dotd" in text or "modt" in text:
         candidates = ["02_08"]
     elif "conveyance" in text and "development" not in text:
@@ -357,6 +353,9 @@ def _wants_rates_only(message: str) -> bool:
         "how much will i pay", "how much do i pay", "amount payable",
         "rent agreement", "rental agreement", "adjustable", "how much sd, td, rf", "sd td rf",
     ))
+    is_fixed_will = _detect_will_code(message) is not None
+    if is_fixed_will and "how much" in text and not re.search(r"\b(?:rates?|percentages?|percent)\b", text):
+        asks_for_amounts = True
     is_lease = bool(re.search(r"\bleases?\b", text)) or any(term in text for term in ("rent agreement", "rental agreement", "tenancy"))
     if is_lease:
         if parse_lease_advance(message) > Decimal("0") or parse_total_rent(message) > Decimal("0"):
@@ -367,14 +366,17 @@ def _wants_rates_only(message: str) -> bool:
     ):
         asks_for_amounts = True
 
-    asks_legal_eligibility = any(term in text for term in (
-        "eligible", "eligibility", "qualify", "qualifies", "exempt", "exemption",
-        "waiver", "remitted", "legally", "legal definition",
-        "can a", "excluded", "exclude", "family definition", "definition of family",
-        "step-mother", "stepmother", "great-grand", "great grand", "would-be",
-        "prospective wife", "relative", "attracts", "trap", "which rate", "or does it",
-        "non-family", "in favour of", "in favor of",
-    ))
+    asks_legal_eligibility = (
+        any(term in text for term in (
+            "eligible", "eligibility", "qualify", "qualifies", "exempt", "exemption",
+            "waiver", "remitted", "legally", "legal definition",
+            "can a", "excluded", "exclude", "family definition", "definition of family",
+            "step-mother", "stepmother", "great-grand", "great grand", "would-be",
+            "prospective wife", "attracts", "trap", "which rate", "or does it",
+            "non-family", "in favour of", "in favor of",
+        ))
+        or bool(re.search(r"(?<!non-)(?<!non\s)\brelatives?\b", text))
+    )
     return asks_for_rates and not asks_for_amounts and not asks_legal_eligibility
 
 
@@ -682,7 +684,14 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     elif amt > Decimal("0") and _as_decimal(plan.amount_rupees) is None:
         updates["amount_rupees"] = str(amt)
 
-    if _wants_rates_only(message):
+    is_multi_schedule = _is_multi_deed_schedule_query(message)
+    candidate_plan = plan.model_copy(update=updates) if updates else plan
+    resolved_codes = _fallback_codes(candidate_plan, message, supported)
+
+    if is_multi_schedule:
+        updates["intent"] = "LOCAL_TOOL"
+        updates["include_rates"] = False
+    elif _wants_rates_only(message) and resolved_codes:
         updates["intent"] = "RATE_LOOKUP"
         updates["include_rates"] = True
 
@@ -702,8 +711,9 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     elif any(term in text for term in ("56(2)", "sister-in-law", "brother's wife", "brothers wife", "rule 61", "rule 71", "difference between")) and amt == Decimal("0"):
         updates["intent"] = "LEGAL_QUERY"
         updates["search_query"] = message
-    elif any(phrase in text for phrase in ("20 deeds", "rates of deeds", "schedule of deeds", "rate schedule", "percentages of deeds", "percentages for different")):
+    elif is_multi_schedule:
         updates["intent"] = "LOCAL_TOOL"
+        updates["include_rates"] = False
     elif "LEASE" in eff_codes and parse_monthly_rent(message) > Decimal("0") and parse_lease_months(message) is not None and not _wants_rates_only(message):
         updates["intent"] = "LOCAL_TOOL"
     elif any(c in eff_codes for c in ("04_02", "04_01")) and (
@@ -718,7 +728,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
             updates["include_rates"] = False
             if not plan.search_query:
                 updates["search_query"] = "Article 6-B Development Agreement cum GPA G.O.Ms.No. 581"
-    elif any(c in eff_codes for c in ("05_04", "05_05", "05_09")) and not _wants_rates_only(message):
+    elif any(c in eff_codes for c in ("05_04", "05_05", "05_09", "20_01", "20_02", "20_03")) and not _wants_rates_only(message):
         updates["intent"] = "CALCULATION"
         updates["include_rates"] = False
         if _as_decimal(updates.get("amount_rupees") or plan.amount_rupees) is None:
@@ -749,6 +759,10 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     ):
         updates["intent"] = "CALCULATION"
         updates["include_rates"] = False
+    elif (updates.get("intent") or plan.intent) == "RATE_LOOKUP" and not resolved_codes:
+        updates["intent"] = "LEGAL_QUERY"
+        updates["include_rates"] = False
+        updates["search_query"] = (plan.search_query or message)[:490]
 
     if (updates.get("intent") or plan.intent) == "CALCULATION":
         updates["include_rates"] = False
@@ -889,6 +903,17 @@ def _fallback_codes(plan: ChatPlan, message: str, supported: list[str]) -> list[
     return _filter_relative_gift_codes(codes, message, supported)
 
 
+_RATE_ROW_CODE_DESCRIPTORS = {
+    "02_01": "Mortgage with Possession",
+    "02_02": "Mortgage without Possession",
+    "03_01": "Gift — Non-Relative",
+    "03_07": "Gift — Others / Non-Relative",
+    "20_01": "Will",
+    "20_02": "Cancellation of Will",
+    "20_03": "Codicil",
+}
+
+
 def _format_rate_rows(rows: list[dict[str, str]], dates: list[date]) -> str:
     if not rows:
         return "No matching local rate rows were found for the requested instrument/date."
@@ -899,15 +924,26 @@ def _format_rate_rows(rows: list[dict[str, str]], dates: list[date]) -> str:
     ]
     for row in rows:
         sd = f"{row['stamp_duty_value']}%" if row["stamp_duty_type"] == "PERCENT" else f"Fixed {format_inr(row['stamp_duty_value'])}"
-        rf = f"{row['reg_fee_value']}%" if row["reg_fee_type"] == "PERCENT" else f"Fixed {format_inr(row['reg_fee_value'])}"
-        cap_notes = []
-        if row.get("reg_fee_min") and Decimal(row["reg_fee_min"]) > 0:
-            cap_notes.append(f"min {format_inr(row['reg_fee_min'], 0)}")
-        if row.get("reg_fee_max") and Decimal(row["reg_fee_max"]) > 0:
-            cap_notes.append(f"max {format_inr(row['reg_fee_max'], 0)}")
-        if cap_notes:
-            rf += f" ({', '.join(cap_notes)})"
+        if (
+            row["reg_fee_type"] == "PERCENT"
+            and Decimal(row["reg_fee_value"]) == Decimal("0")
+            and row.get("reg_fee_min")
+            and row.get("reg_fee_max")
+            and Decimal(row["reg_fee_min"]) == Decimal(row["reg_fee_max"]) > Decimal("0")
+        ):
+            rf = f"Fixed {format_inr(row['reg_fee_min'])}"
+        else:
+            rf = f"{row['reg_fee_value']}%" if row["reg_fee_type"] == "PERCENT" else f"Fixed {format_inr(row['reg_fee_value'])}"
+            cap_notes = []
+            if row.get("reg_fee_min") and Decimal(row["reg_fee_min"]) > 0:
+                cap_notes.append(f"min {format_inr(row['reg_fee_min'], 0)}")
+            if row.get("reg_fee_max") and Decimal(row["reg_fee_max"]) > 0:
+                cap_notes.append(f"max {format_inr(row['reg_fee_max'], 0)}")
+            if cap_notes:
+                rf += f" ({', '.join(cap_notes)})"
         qualifiers: list[str] = [_human_area_label(row.get("area_type"))]
+        if row["instrument_code"] in _RATE_ROW_CODE_DESCRIPTORS:
+            qualifiers.append(_RATE_ROW_CODE_DESCRIPTORS[row["instrument_code"]])
         if row["property_subtype"] != "ALL":
             qualifiers.append(row["property_subtype"])
         qual_str = f" ({', '.join(qualifiers)})"
@@ -1064,7 +1100,7 @@ def _calculation_evidence(
             area = "ALL"
         else:
             return None, None, "What is the property jurisdiction: Gram Panchayat, Municipality, Corporation, or Cantonment?"
-    if code not in ("05_04", "05_05", "05_09") and amount is None and consideration is None and market_value is None:
+    if code not in ("05_04", "05_05", "05_09", "20_01", "20_02", "20_03") and amount is None and consideration is None and market_value is None:
         return None, None, "What is the consideration amount and/or market value? I need the value to calculate payable rupees."
 
     if amount is not None:
