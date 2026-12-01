@@ -1,8 +1,23 @@
-# AP IGRS Assistant — Deterministic Duty Engine & Two-Track Hybrid Legal RAG
+# AP IGRS Assistant
 
-An engineering-first legal and stamp duty intelligence system for **Andhra Pradesh Registration & Stamps (IGRS / CARD 2.0)**. Designed around strict separation of concerns: **all statutory rupee arithmetic runs deterministically in Python against temporal SQL tables (`igrs_ap.db`)**, while **statutory/circular Q&A runs through a metadata-filtered Hybrid RAG pipeline (`stage7_hybrid_rag.db` + `legal_knowledge.db`) and optional Gemini synthesis**.
+**An AI legal & property-registration assistant for Andhra Pradesh (IGRS / CARD 2.0) that calculates exact stamp duty and searches 4,363 pages of laws and circulars — without ever letting an LLM guess your money math.**
 
-> **Operational Status:** Independent engineering prototype — **not** an official AP IGRS portal, and not certified for live fee collection, Section 22-A parcel clearance, or official audit reliance until department-led rate verification, SSO/RBAC provisioning, and legal sign-off are completed.
+### What Does This Project Actually Do?
+
+If you are buying, selling, gifting, leasing, exchanging, partitioning property, or reviewing an audit in **Andhra Pradesh**, you normally have to dig through decades of Revenue Government Orders (G.O.s), the Indian Stamp Act (Schedule I-A), the Registration Act, and Sub-Registrar Office (SRO) circulars just to answer two basic questions:
+
+1. **"How much money do I actually have to pay at the SRO?"**
+   Ask in plain English — e.g. *"50L flat sale deed in Vijayawada"*, *"exchange of 45L and 62L plots"*, *"what if it has 22 pages?"*, *"home loan closed, charges to release deposit of title deeds"*, or *"how much delay fine if presented 5 months late?"*.
+   Instead of letting Gemini guess numbers, the backend runs **strict Python calculators against a temporal SQL database (`igrs_ap.db`)** to compute exact Stamp Duty, Transfer Duty, Registration Fee, extra-sheet CARD User Charges, structure depreciation, Section 41-A historical differences, land unit conversions (Acres/Cents/Guntas/Ankanams → Sq. Yards), and generates an **HMAC-SHA256 tamper-proof Check-Slip**.
+
+2. **"What does the law / latest AP circular say about my situation?"**
+   Ask legal questions — e.g. *"does an 11-month residential lease need registration in AP?"*, *"seller wants to unilaterally cancel a registered sale deed under Rule 26(i)(k)"*, *"Sub-Registrar refused registration u/s 71, how many days to appeal?"*, *"did AP abolish transfer duty in March 2026?"*, or *"step-mother / brother's wife gift duty exemptions"*.
+   The system searches **4,363 privacy-cleaned statutory chunks (`stage7_hybrid_rag.db`)** spanning AP Stamp Act, Registration Act, G.O.s (`394`, `395`, `463`, `581`, `588`, `1481`), and AP Registration Diaries, fusing keyword (BM25) + vector similarity so Gemini (when enabled) answers strictly from retrieved legal citations.
+
+3. **Built-in Admin Rate Governance (Maker-Checker Console)**
+   Department admins can log into the Governance tab (`POST /api/auth/login`), submit draft G.O. rates (`PENDING_REVIEW`, like `G.O.Ms.No. 478`), **Approve & Publish** (automatically closing prior rate windows), **Reject** bad drafts, or **Revert** a published mistake — with every change recorded in an immutable audit log.
+
+> **Honest Scope Note:** This is an **independent working engineering prototype**, not an official Andhra Pradesh Government portal. Local Section 22-A prohibited land checks never claim parcel clearance — they always direct users to verify live records on [`registration.ap.gov.in`](https://registration.ap.gov.in).
 
 ---
 
@@ -33,17 +48,17 @@ The platform splits **offline curation & indexing** cleanly from **live request 
 
 ```mermaid
 flowchart LR
-    Raw["Raw Sources: Stamp Act 1899, Reg Act 1908, GO 394/395/581/588/1481, AP Diaries 2010 & 2024"] --> Stage["Staging & Sanitization (scripts/staging_pipeline + curate_stage7_dotted_and_go1129.py)"]
-    Stage --> StagingDB["source_staging.db (29 Docs, 4,464 Provisions, 187 Rate Evidence Rows)"]
-    StagingDB --> Gate{"Pre-Index Gates: Privacy / PII / TOC Filter"}
-    Gate -- "101 Excluded (90 PII, 9 Personal, 2 TOC)" --> Dropped["Withheld from Index"]
-    Gate -- "4,363 Clean Chunks" --> Index7["stage7_hybrid_rag.db (FTS5 BM25 + 512-dim Vectors)"]
-    Seeds["CSV Seeds (duty_rates, lease_rates, structure_rates, user_charges)"] --> RuntimeDB["igrs_ap.db (SQLite / PostgreSQL via seed.py)"]
-    Stage6["Stage 6 Crosswalk (111 CARD Deeds + Review Queue)"] --> AdminQueue["/api/admin/stage6/import-approve"] --> RuntimeDB
+    Raw["Raw AP Acts, GOs and Diaries"] --> Stage["Staging and Curated Extraction"]
+    Stage --> StagingDB[("source_staging.db: 4464 Provisions")]
+    StagingDB --> Gate{"Pre-Index Safety Gate"}
+    Gate -->|101 Excluded PII or TOC| Dropped["Withheld from Search"]
+    Gate -->|4363 Clean Chunks| Index7[("stage7_hybrid_rag.db: BM25 and Vectors")]
+    Seeds["Verified CSV Seeds and 111 Deeds"] --> RuntimeDB[("igrs_ap.db: Temporal Rates and Logs")]
+    Stage6["Stage 6 Reconciliation Queue"] --> RuntimeDB
 ```
 
 1. **Raw Acquisition & Structural Staging (`scripts/staging_pipeline/`):** Parses raw statutory acts, Government Orders (`.PDF`), circulars, and diary extracts (`Dairy 2010.pdf`, `Dairy 2024.txt`, `BSR - Indian Stamp Act 1899(1).txt`, `BSR - Registration Act 1908.txt`) into `data/source_staging.db` with page/line locators, temporal windows (`effective_from`/`effective_to`), authority class (`PRIMARY`, `DEPARTMENTAL_ORDER`, `SECONDARY`), and review status.
-2. **Targeted Curated Provision Injection (`scripts/curate_stage7_dotted_and_go1129.py`):** Extracts verified statutory clauses cleanly where OCR/chunking breaks context — including `Sec. 17(1)(d)` (AP Act 4 of 1999 11-month lease rule), `Secs. 71/72/73` (Refusal & 30-day District Registrar appeal), `Rule 26(i)(k)` + `RC.No.General/Can/18492/2009` (unilateral vs. mutual cancellation), `Art. 46` Release vs. *K.V. Subba Rao* (`AIR 1986 AP 42 (FB)`), `G.O.Ms.No. 581`, `G.O.Ms.No. 1481` / `CCRA.3/6216/08A`, `Sec. 56(2)` / `G.O.Ms.No. 395`, Clerical vs. Material Rectification, Dotted Lands (`REV01-LANAOLAND`), Sec. 22-B (`CARD/e-1730463`), and flags historical `Dairy 2010` Transfer Duty (`2%–3%`) rows with `effective_to='2014-11-25'`.
+2. **Curated Statutory Provisions (`scripts/curate_stage7_dotted_and_go1129.py`):** Extracts verified statutory clauses cleanly where OCR/chunking breaks context — including `Sec. 17(1)(d)` (AP Act 4 of 1999 11-month lease rule), `Secs. 71/72/73` (Refusal & 30-day District Registrar appeal), `Rule 26(i)(k)` + `RC.No.General/Can/18492/2009` (unilateral vs. mutual cancellation), `Art. 46` Release vs. *K.V. Subba Rao* (`AIR 1986 AP 42 (FB)`), `G.O.Ms.No. 581`, `G.O.Ms.No. 1481` / `CCRA.3/6216/08A`, `Sec. 56(2)` / `G.O.Ms.No. 395`, Clerical vs. Material Rectification, Dotted Lands (`REV01-LANAOLAND`), Sec. 22-B (`CARD/e-1730463`), and flags historical `Dairy 2010` Transfer Duty (`2%–3%`) rows with `effective_to='2014-11-25'`.
 3. **Privacy-Gated Hybrid Vector & Lexical Build (`scripts/build_stage7_hybrid_rag.py`):** Filters out records matching PII patterns (emails, Indian mobile numbers, 12-digit Aadhaar-like numbers, PAN patterns), personal contact pages, and table-of-contents fragments (`101` records dropped out of `4,464`), indexing **`4,363`** chunks into:
    - **Lexical index:** SQLite **FTS5 BM25** (`rag_fts`)
    - **Dense vector index:** **512-dimensional signed feature-hash cosine vectors** (word unigrams + character 3/4-grams, batch size `256`) stored in `rag_vectors` (with optional offline `--embedding-model` local `sentence-transformers` swap).
@@ -55,18 +70,18 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    UI["frontend/index.html (HTTP + Bearer JWT + session_id)"] --> API["FastAPI (/api/chat, /api/calculate, /api/admin/*)"]
-    API --> Carry{"_apply_followup_slot_carryover(session_id)"}
-    Carry -- "Single-Param Override (pages / date / subtype / MV)" --> Recalc["Track A Recalculation + Archive Check-Slip"]
-    Carry -- "New Query" --> Mode{"Gemini Active & !IS_PRODUCTION?"}
-    Mode -- "Offline / Fallback" --> LocalOrch["chatbot_orchestrator.process_chat_message()"]
-    Mode -- "Gemini Active" --> Plan["_plan_with_gemini() -> _normalize_plan_from_message()"]
-    Plan --> TrackSplit{"Intent Router"}
-    TrackSplit -- "CALCULATION / HISTORICAL / LOCAL_TOOL (Math)" --> TrackA["Track A: duty_calculator / structure_calc / fines_calc / area_converter + HMAC Check-Slip"]
-    TrackSplit -- "LEGAL_QUERY / RATE_LOOKUP" --> TrackB["Track B: search_legal_knowledge() -> stage7_hybrid_rag + legal_knowledge + SQL DutyRate -> _synthesize()"]
-    TrackSplit -- "Telangana / Unverified / Sec 22-A / Missing RAG" --> TrackC["Track C: Refusal / CARD PRIMME Redirect / Clarification"]
-    TrackA --> PostGuard["Post-Check: Zero Unverified Tables, Woman Buyer Note, Exchange Art.27 Note, Save Session Slots"]
-    TrackB --> PostGuard
+    UI["Web UI: Chat and Admin Tabs"] --> API["FastAPI Backend and Session Memory"]
+    API --> Carry{"Follow-up Slot Carryover"}
+    Carry -->|Modified Pages Date or Subtype| TrackA["Track A: Python Calculator and HMAC Slip"]
+    Carry -->|New Request| Mode{"Gemini Enabled"}
+    Mode -->|No| Orch["Local Orchestrator Fallback"]
+    Mode -->|Yes| Plan["Gemini Planner and Rule Overrides"]
+    Plan --> Route{"Route by Intent"}
+    Route -->|Duty Fine Lease Structure Area| TrackA
+    Route -->|Legal Circular or Statute Query| TrackB["Track B: Hybrid RAG and Cited Synthesis"]
+    Route -->|Sec 22A Telangana or Missing Source| TrackC["Track C: Safety Stop or CARD PRIMME"]
+    TrackA --> Done["Verified Reply and Save Session Slots"]
+    TrackB --> Done
 ```
 
 Every `/api/chat` call executes in strict order:
@@ -89,14 +104,13 @@ Every `/api/chat` call executes in strict order:
 
 ```mermaid
 flowchart LR
-    Draft["POST /api/admin/rates (or Stage 6 Queue)"] -- "PENDING_REVIEW" --> Queue["Governance Pending Queue (UI & API)"]
-    Queue -- "ADMIN Approval" --> Approve["POST /api/admin/rates/{id}/approve (or atomic /bulk-approve)"]
-    Queue -- "ADMIN Discard" --> Reject["DELETE /api/admin/rates/{id}/reject -> Deleted"]
-    Approve -- "Closes Prior Active Window (effective_to = new.effective_from - 1d)" --> Active["VERIFIED in igrs_ap.db (Instant Runtime SQL Effect)"]
-    Active -- "ADMIN Undo Mistake" --> Revert["POST /api/admin/rates/{id}/revert -> REVERTED & Restores Prior effective_to = NULL"]
-    Approve -. "Every Action" .-> Audit["Immutable admin_audit_logs"]
-    Reject -. "Every Action" .-> Audit
-    Revert -. "Every Action" .-> Audit
+    Draft["Submit Draft Rate PENDING_REVIEW"] --> Queue["Governance Review Queue"]
+    Queue -->|Approve and Publish| Active["VERIFIED in SQL - Closes Prior Window"]
+    Queue -->|Reject Mistake| Discarded["Deleted from Queue"]
+    Active -->|Revert Published Mistake| Reverted["REVERTED - Restores Prior Active Window"]
+    Active -.->|Logged| Audit[("admin_audit_logs")]
+    Discarded -.->|Logged| Audit
+    Reverted -.->|Logged| Audit
 ```
 
 - **Auth & RBAC (`core/auth.py`):** Stateless HS256 JWT (`POST /api/auth/login`, 12-hour TTL) issuing `OFFICER` (chat & pilot feedback) and `ADMIN` (full governance tab + APIs) tokens, alongside `x-admin-token` header validation (`ADMIN_API_TOKEN` mandatory on `/bulk-approval-preview` and `/bulk-approve`).
