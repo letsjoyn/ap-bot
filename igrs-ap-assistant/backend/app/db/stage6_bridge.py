@@ -79,6 +79,27 @@ def _default_authorities_for_code(norm_code: str, art_ref: str) -> tuple[str, st
             "Exempt (Not Applicable)",
             "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013 (Fixed ₹1,000)",
         )
+    if norm_code in {"09_04", "09_05"}:
+        return (
+            "Art. 42(g) · G.O.Ms.No. 1128, Rev (Regn-I), dt. 13.06.2005 & G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
+            "Art. 42(g) · G.O.Ms.No. 1128, Rev (Regn-I), dt. 13.06.2005",
+            "Exempt (Not Applicable)",
+            "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013 (0.5%, min ₹1,000 / max ₹20,000)",
+        )
+    if norm_code == "02_01":
+        return (
+            "Art. 35(a) · G.O.Ms.No. 583, Rev (Regn-I), dt. 30.11.2013 & G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
+            "Art. 35(a) · G.O.Ms.No. 583, Rev (Regn-I), dt. 30.11.2013",
+            "AP Transfer Duty (1.5%)",
+            "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
+        )
+    if norm_code == "02_02":
+        return (
+            "Art. 35(b) · G.O.Ms.No. 583, Rev (Regn-I), dt. 30.11.2013 & G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
+            "Art. 35(b) · G.O.Ms.No. 583, Rev (Regn-I), dt. 30.11.2013",
+            "Exempt (Not Applicable)",
+            "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
+        )
     return (
         f"{art_ref} · Indian Stamp Act 1899 (AP Sch. I-A) & G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013",
         f"{art_ref} · Indian Stamp Act 1899 (AP Sch. I-A)",

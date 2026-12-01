@@ -360,6 +360,13 @@ def api_system_status(session: Session = Depends(get_session)):
     slip_count = session.query(CardCheckSlipRecord).count()
     total_rates = session.query(DutyRate).count()
     verified_rates = session.query(DutyRate).filter(DutyRate.verification_status == "VERIFIED").count()
+    pending_codes = sorted({
+        row[0]
+        for row in session.query(DutyRate.instrument_code)
+        .filter(DutyRate.verification_status != "VERIFIED")
+        .all()
+        if row[0]
+    })
     pending_rates = total_rates - verified_rates
 
     collection = get_chroma_collection()
@@ -392,6 +399,8 @@ def api_system_status(session: Session = Depends(get_session)):
         "chroma_vectors": chroma_count,
         "stage7_rag_records": stage7_records,
         "verified_rates": verified_rates,
+        "pending_review_rates": pending_rates,
+        "pending_review_codes": pending_codes,
         "total_rates": total_rates,
         "prohibited_records": prohibited_count,
         "archived_slips": slip_count,

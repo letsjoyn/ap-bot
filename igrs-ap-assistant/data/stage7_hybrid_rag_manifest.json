@@ -2,11 +2,12 @@
   "stage": "7 of 9 — metadata-filtered hybrid legal RAG",
   "status": "INDEX_BUILT_REVIEW_STATUS_PRESERVED",
   "source_database": "data/source_staging.db",
-  "source_database_sha256": "5b5fdbc3b80378fe08c12001846bf872da98a4c2ccf594a1bd2207b56b3f45a9",
+  "source_database_sha256": "5d541ed2d3959e6afd5e341bad4aef2294cb651712154ca0a4ef8f0540a1d3ec",
   "index_database": "stage7_hybrid_rag.db",
-  "generated_records": 4455,
+  "generated_records": 4457,
   "indexed_records": 4356,
-  "source_files_with_records": 23,
+  "batch_size": 256,
+  "source_files_with_records": 24,
   "scope_counts": {
     "chit_funds": 188,
     "criminal_procedure": 47,
@@ -15,6 +16,7 @@
     "unclassified": 184
   },
   "excluded_counts": {
+    "toc_candidate": 2,
     "privacy_scope": 90,
     "personal_material": 9
   },
@@ -22,12 +24,12 @@
   "privacy_policy": "Pattern-matched email, Indian mobile, 12-digit identifier, and PAN-like content is excluded; withheld non-legal records and recognized personal diary/contact/identity form pages are also not indexed.",
   "retrieval": {
     "lexical": "SQLite FTS5 BM25",
-    "dense": "Pre-cached local SentenceTransformer cosine embeddings (384 dimensions; model=BAAI/bge-small-en-v1.5)",
-    "embedding_backend": "sentence_transformers",
-    "embedding_model": "BAAI/bge-small-en-v1.5",
-    "embedding_dimensions": 384,
+    "dense": "Offline signed feature-hash cosine vectors (512 dimensions; word tokens plus character 3/4-grams)",
+    "embedding_backend": "feature_hash_v1",
+    "embedding_model": null,
+    "embedding_dimensions": 512,
     "fusion": "Reciprocal-rank fusion; source metadata remains canonical in SQLite",
-    "semantic_limit": "Pretrained model is local-only; source documents are not sent to an embedding API."
+    "semantic_limit": "Feature hashing is a local lexical-vector baseline, not a pretrained language embedding; it does not provide translation or deep semantic equivalence."
   },
   "runtime_rate_data_changed": false,
   "legacy_legal_database_changed": false,

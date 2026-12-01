@@ -986,3 +986,409 @@ def test_batch6_delay_fines_aadhaar_41a_challan_and_zero_leaks(session, monkeypa
     lease_res = process_chat_message(session, "residential lease for 36 months at ₹20,000 monthly rent")
     assert "a 36-month" in lease_res.reply
     assert "an 36-month" not in lease_res.reply
+
+
+def test_final_qa_clarifications_and_new_legal_routes(session):
+    rectification = process_chat_message(
+        session,
+        "party wants rectification deed to change survey number and 3 boundaries of old sale deed. just 1000 rs fee or fresh sale stamp duty?",
+    )
+    assert rectification.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert rectification.card_slip is None
+    assert "Changing the survey number" not in rectification.reply
+
+    dotted = process_chat_message(
+        session, "dotted land claim has only 12 years ror record, is that enough?"
+    )
+    assert dotted.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert "Multiple documents must not be insisted upon" not in dotted.reply
+    assert not dotted.reply.startswith("**Direct Answer:** **Yes.**")
+
+    layout = process_chat_message(
+        session,
+        "collector sent memo telling me not to register plots in unauthorized layout, no 22a notification. can i refuse?",
+    )
+    assert layout.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert "cannot refuse registration solely" not in layout.reply.lower()
+
+    marriage = process_chat_message(session, "new hindu marriage reg fee, holiday fee and outside office fee?")
+    assert marriage.intent == "RATE_LOOKUP"
+    for fee in ("₹500", "₹5,000", "₹100", "G.O.Ms.No. 609"):
+        assert fee in marriage.reply
+    from backend.app.db.models import UserCharge
+    marriage_charges = {
+        row.service_code: row.charge_amount
+        for row in session.query(UserCharge).filter(UserCharge.service_code.like("MARRIAGE_%"))
+    }
+    assert marriage_charges == {
+        "MARRIAGE_REGISTRATION": Decimal("500.00"),
+        "MARRIAGE_OUTSIDE_OFFICE": Decimal("5000.00"),
+        "MARRIAGE_PUBLIC_HOLIDAY": Decimal("5000.00"),
+        "MARRIAGE_SEARCH": Decimal("100.00"),
+        "MARRIAGE_CERTIFIED_COPY": Decimal("100.00"),
+    }
+
+    chit = process_chat_message(
+        session, "chit fund firm has 3 partners vs 4 partners, max total chit amount allowed? also foreman security?"
+    )
+    assert chit.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert "Matching circular not found" not in chit.reply
+
+    gift = process_chat_message(session, "stamp duty for 25L gift")
+    assert gift.intent == "NEED_CLARIFICATION"
+    assert "recipient relationship" in gift.reply.lower()
+    assert "jurisdiction" in gift.reply.lower()
+    assert "2%" in gift.reply and "5%" in gift.reply
+
+    partition = process_chat_message(session, "partition deed for 60 lakhs among family")
+    assert partition.intent == "NEED_CLARIFICATION"
+    assert "calculate partition duty on the full" in partition.reply.lower()
+    assert partition.card_slip is None
+
+    gpa = process_chat_message(session, "what is stamp duty on gpa for 50L plot?")
+    assert gpa.intent == "NEED_CLARIFICATION"
+    assert "09_05" in gpa.reply and "09_04" in gpa.reply and "41_03" in gpa.reply
+    assert "₹1,000 fixed" in gpa.reply and "₹50,000.00 (1%)" in gpa.reply
+    assert "₹2,00,000.00 (4%)" in gpa.reply
+
+    old_sale = process_chat_message(session, "sale deed 20 lakhs executed in 2007, how much was total duty?")
+    assert old_sale.intent == "NEED_CLARIFICATION"
+    assert "jurisdiction" in old_sale.reply.lower() and "flat/apartment" in old_sale.reply.lower()
+    assert "7% SD + 2% TD" in old_sale.reply
+    assert "6% SD + 3% TD" in old_sale.reply
+    assert "5% SD + 2% TD" in old_sale.reply
+
+    lease = process_chat_message(session, "lease deed for 6 years, 20k monthly rent, how much sd?")
+    assert lease.intent == "NEED_CLARIFICATION"
+    assert "AAR is ₹2,40,000.00" in lease.reply
+    assert "Residential | ₹2,400.00" in lease.reply
+    assert "Commercial | ₹4,800.00" in lease.reply
+    assert "₹240.00" in lease.reply and "₹100.00" in lease.reply
+
+
+def test_final_qa_cases_remain_deterministic_with_gemini_planner(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    synth_calls = []
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: synth_calls.append(args[-1]) or "Synthesized from retrieved evidence.")
+
+    prompts = (
+        "party wants rectification deed to change survey number and 3 boundaries of old sale deed. just 1000 rs fee or fresh sale stamp duty?",
+        "dotted land claim has only 12 years ror record, is that enough?",
+        "collector sent memo telling me not to register plots in unauthorized layout, no 22a notification. can i refuse?",
+        "new hindu marriage reg fee, holiday fee and outside office fee?",
+        "chit fund firm has 3 partners vs 4 partners, max total chit amount allowed? also foreman security?",
+        "stamp duty for 25L gift",
+        "partition deed for 60 lakhs among family",
+        "what is stamp duty on gpa for 50L plot?",
+        "sale deed 20 lakhs executed in 2007, how much was total duty?",
+        "lease deed for 6 years, 20k monthly rent, how much sd?",
+    )
+    for prompt in prompts:
+        result = run_gemini_chat(session, prompt)
+        assert result.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND", "RATE_LOOKUP", "NEED_CLARIFICATION"}, prompt
+        assert "PENDING_REVIEW" not in result.reply
+        assert "authority=" not in result.reply
+    assert synth_calls
+    assert any("legal_docs" in str(evidence) for evidence in synth_calls)
+
+
+def test_paraphrase_router_and_partition_special_rate_regressions(session, monkeypatch):
+    from backend.app.engine import chatbot_orchestrator as orchestrator
+    from backend.app.engine.chatbot_orchestrator import parse_rupee_shares
+
+    door_number = process_chat_message(
+        session,
+        "rectification deed changing only house door number; extent and boundaries stay the same. fresh stamp duty?",
+    )
+    assert door_number.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert "Changing the survey number" not in door_number.reply
+    assert "fresh Sale Deed" not in door_number.reply
+
+    dotted = process_chat_message(
+        session,
+        "Can the Tahsildar insist on 3 proofs for dotted-land deletion when the claimant has 15 years of Webland/ROR?",
+    )
+    assert dotted.intent in {"LEGAL_QUERY", "LEGAL_NOT_FOUND"}
+    assert not dotted.reply.startswith("**Direct Answer:** **Yes.**")
+    assert "Multiple documents must not be insisted upon" not in dotted.reply
+
+    poa = process_chat_message(
+        session,
+        "poa given to my brother to sell my 80L land in Guntur, total charges?",
+    )
+    assert poa.intent == "CALCULATION_OK"
+    assert poa.card_slip["instrument_code"] == "09_05"
+    assert Decimal(str(poa.card_slip["stamp_duty"])) == Decimal("1000")
+    assert Decimal(str(poa.card_slip["transfer_duty"])) == Decimal("0")
+    assert Decimal(str(poa.card_slip["registration_fee"])) == Decimal("20000")
+    assert Decimal(str(poa.card_slip["total_payable"])) == Decimal("21500")
+
+    query = "family partition of ancestral agricultural land worth 18 lakhs after father died without will — is stamp duty 1% on vss or flat 1000?"
+    assert parse_rupee_shares(query) == []
+    partition = process_chat_message(session, query)
+    assert partition.intent == "CALCULATION_OK"
+    assert partition.card_slip["instrument_code"] == "04_02_AGRI_INTESTATE_GT_10L"
+    assert Decimal(str(partition.card_slip["stamp_duty"])) == Decimal("1000")
+    assert Decimal(str(partition.card_slip["registration_fee"])) == Decimal("1000")
+    assert Decimal(str(partition.card_slip["user_charge"])) == Decimal("500")
+    assert Decimal(str(partition.card_slip["total_payable"])) == Decimal("2500")
+    assert "pending source review" in partition.reply.lower()
+
+    queried_domains = []
+    monkeypatch.setattr(
+        orchestrator,
+        "search_legal_knowledge",
+        lambda *args, **kwargs: queried_domains.append(kwargs.get("domain")) or [],
+    )
+    chit = process_chat_message(session, "Partnership firm with 2 partners wants to start chit business; max chit amount?")
+    assert queried_domains == ["chit_funds"]
+    assert chit.intent == "LEGAL_NOT_FOUND"
+    assert "Matching circular not found" not in chit.reply
+
+
+def test_historical_agpa_adjustability_query_is_not_an_audit_comparison(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    query = "party paid 1% sd on agpa back in 2008 under go 1481. now coming for final sale deed, can we adjust that 1%?"
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="HISTORICAL_COMPARISON"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("AGPA adjustability answer must stay local"))
+
+    result = run_gemini_chat(session, query)
+    assert result.intent == "LEGAL_QUERY"
+    assert "**No**" in result.reply
+    assert "G.O.Ms.No. 1481" in result.reply and "CCRA.3/6216/08A" in result.reply
+    assert result.audit_comparison is None
+
+
+# ==============================================================================
+# Live QA 10-Prompt Regression Tests (#1, #5-#10 Bugs Fixed Structurally)
+# ==============================================================================
+
+
+def test_qa10_relative_today_date_overrides_hallucinated_llm_date(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(
+        agent,
+        "_plan_with_gemini",
+        lambda *args: ChatPlan(
+            intent="CALCULATION",
+            instrument_codes=["01_01"],
+            execution_date="2024-05-14",
+            rate_dates=["2024-05-14"],
+            amount_rupees="1500000",
+        ),
+    )
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    res = run_gemini_chat(session, "What is the total fee for a sale deed worth Rs.15 lakh today?")
+    assert res.intent == "CALCULATION_OK"
+    assert res.card_slip is not None
+    assert res.card_slip["execution_date"] == date.today().isoformat()
+    assert "2024-05-14" not in res.reply
+    assert Decimal(str(res.card_slip["total_payable"])) == Decimal("113000")
+
+    # Even if _calculation_evidence is called directly with a stale LLM plan date, force date.today()
+    direct_data, _, err = agent._calculation_evidence(
+        session,
+        ChatPlan(intent="CALCULATION", instrument_codes=["01_01"], execution_date="2024-05-14", amount_rupees="1500000"),
+        message="What is the total fee for a sale deed worth Rs.15 lakh today?",
+    )
+    assert err is None
+    assert direct_data["execution_date"] == date.today().isoformat()
+
+
+def test_qa10_standalone_user_charges_route(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.duty_calculator import calculate_user_charges
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    uc = calculate_user_charges(14)
+    assert uc["book1_total"] == Decimal("540")
+    assert uc["book34_total"] == Decimal("140")
+
+    q = "How much are the user charges for a 14-page document?"
+    local_res = process_chat_message(session, q)
+    assert local_res.intent == "USER_CHARGES"
+    assert "₹540.00" in local_res.reply
+    assert "₹140.00" in local_res.reply
+    assert "G.O.Ms.No. 192" in local_res.reply
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="RATE_LOOKUP"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("Standalone user charges must stay deterministic"))
+    g_res = run_gemini_chat(session, q)
+    assert g_res.intent == "USER_CHARGES"
+    assert "₹540.00" in g_res.reply
+    assert "₹140.00" in g_res.reply
+    assert "No matching" not in g_res.reply
+
+
+def test_qa10_short_term_lease_total_rent_under_one_year(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.chatbot_orchestrator import parse_total_rent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    q = "A lease for 8 months with total rent Rs.2,40,000 — what is the stamp duty?"
+    assert parse_total_rent(q) == Decimal("240000")
+
+    res = process_chat_message(session, q)
+    assert res.intent == "CALCULATION_OK"
+    assert res.card_slip is not None
+    assert res.card_slip["instrument_code"] == "LEASE"
+    assert res.card_slip["calc_basis_used"] == "TOTAL_RENT"
+    assert Decimal(str(res.card_slip["stamp_duty"])) == Decimal("960")
+    assert Decimal(str(res.card_slip["registration_fee"])) == Decimal("240")
+    assert Decimal(str(res.card_slip["user_charge"])) == Decimal("100")
+    assert Decimal(str(res.card_slip["total_payable"])) == Decimal("1300")
+    assert "₹960.00" in res.reply and "₹1,300.00" in res.reply
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="CALCULATION"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("Short-term lease uses local calculation"))
+    g_res = run_gemini_chat(session, q)
+    assert g_res.intent == "CALCULATION_OK"
+    assert Decimal(str(g_res.card_slip["total_payable"])) == Decimal("1300")
+
+
+def test_qa10_partial_fee_gift_transfer_duty_routes_to_calculator_and_blocks_llm_table(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    q = "Gift deed to my father, property worth Rs.30 lakh, in a panchayat area — what is the transfer duty?"
+    local_res = process_chat_message(session, q)
+    assert local_res.intent == "CALCULATION_OK"
+    assert local_res.card_slip["instrument_code"] == "03_05"
+    assert Decimal(str(local_res.card_slip["transfer_duty"])) == Decimal("15000")
+    assert Decimal(str(local_res.card_slip["user_charge"])) == Decimal("500")
+    assert Decimal(str(local_res.card_slip["total_payable"])) == Decimal("85500")
+    assert "₹15,000.00" in local_res.reply and "G.O.Ms.No. 463" in local_res.reply
+
+    # Even if Gemini planner initially guesses LEGAL_QUERY and include_rates=True, must normalize to CALCULATION
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LEGAL_QUERY", include_rates=True))
+    monkeypatch.setattr(
+        agent,
+        "_synthesize",
+        lambda *args: "Fee & Duty Breakdown Table\n| Transfer Duty | ₹10,000.00 |\n| Total Payable | ₹85,000.00 |",
+    )
+    g_res = run_gemini_chat(session, q)
+    assert g_res.intent == "CALCULATION_OK"
+    assert "₹15,000.00" in g_res.reply
+    assert "₹85,500.00" in g_res.reply
+    assert "₹85,000.00" not in g_res.reply
+    assert "### Applicable rates" not in g_res.reply
+
+
+def test_qa10_partition_natural_share_clauses_and_trick_question_and_mortgage_citations(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.chatbot_orchestrator import parse_rupee_shares
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    q = "Partition deed where my separated share is Rs.30 lakh and my brother's is Rs.20 lakh — is duty charged on Rs.50 lakh or Rs.30 lakh?"
+    assert parse_rupee_shares(q) == [Decimal("3000000"), Decimal("2000000")]
+
+    res = process_chat_message(session, q)
+    assert res.intent == "CALCULATION_OK"
+    assert res.card_slip is not None
+    assert res.card_slip["instrument_code"] == "04_02"
+    assert Decimal(str(res.card_slip["chargeable_value"])) == Decimal("2000000")
+    assert Decimal(str(res.card_slip["stamp_duty"])) == Decimal("20000")
+    assert Decimal(str(res.card_slip["registration_fee"])) == Decimal("1000")
+    assert Decimal(str(res.card_slip["user_charge"])) == Decimal("500")
+    assert Decimal(str(res.card_slip["total_payable"])) == Decimal("21500")
+    assert "Neither" in res.reply
+    assert "₹20,00,000.00" in res.reply
+    assert "G.O.Ms.No. 478" in res.reply and "05.12.2025" in res.reply
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LEGAL_QUERY"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("Partition share calculation stays local"))
+    g_res = run_gemini_chat(session, q)
+    assert g_res.intent == "CALCULATION_OK"
+    assert Decimal(str(g_res.card_slip["total_payable"])) == Decimal("21500")
+
+    # Tests #5 & #6: Mortgage 02_01 & 02_02 must cite G.O.Ms.No. 583, dt. 30.11.2013
+    m_with = process_chat_message(session, "Mortgage with possession, Rs.10 lakh — what is the stamp duty?")
+    m_without = process_chat_message(session, "Mortgage without possession, Rs.10 lakh — what is the stamp duty?")
+    assert "G.O.Ms.No. 583" in m_with.reply and "30.11.2013" in m_with.reply
+    assert "G.O.Ms.No. 583" in m_without.reply and "30.11.2013" in m_without.reply
+
+
+def test_qa2_poa_hard_blocks_gift_and_dotted_lands_rag_plus_go1129_supersession(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+    from backend.app.engine.hybrid_rag import search_stage7
+    from backend.app.engine.legal_search import search_legal_knowledge
+
+    # 1. POA to brother must hard-block hallucinated Gift (03_06) and route deterministically to 09_05
+    poa_query = "poa given to my brother to sell my 80L land in guntur, total charges?"
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(
+        agent,
+        "_plan_with_gemini",
+        lambda *args: ChatPlan(
+            intent="CALCULATION",
+            instrument_codes=["03_06"],
+            jurisdiction="MUNICIPAL_CORP",
+            amount_rupees="8000000",
+        ),
+    )
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "Summary citing Art. 42(g).")
+    poa_res = run_gemini_chat(session, poa_query)
+    assert poa_res.intent == "CALCULATION_OK"
+    assert poa_res.card_slip is not None
+    assert poa_res.card_slip["instrument_code"] == "09_05"
+    assert Decimal(str(poa_res.card_slip["stamp_duty"])) == Decimal("1000")
+    assert Decimal(str(poa_res.card_slip["transfer_duty"])) == Decimal("0")
+    assert Decimal(str(poa_res.card_slip["registration_fee"])) == Decimal("20000")
+    assert Decimal(str(poa_res.card_slip["user_charge"])) == Decimal("500")
+    assert Decimal(str(poa_res.card_slip["total_payable"])) == Decimal("21500")
+    assert "G.O.Ms.No. 1128" in poa_res.reply
+
+    # Also ensure SPA / GPA with settlement/gift bait words never falls into 03_*
+    supported = agent._supported_codes(session)
+    assert agent._infer_instrument_codes("spa given to my father to sell land", supported) == ["09_05"]
+
+    # 2. Dotted lands 22-A + webland/ror paraphrase retrieves Memo dt. 23.03.2022 (Paras 6-7) in BOTH Stage 7 & legacy RAG
+    dotted_query = (
+        "can tahsildar or collector ask for 3 different proofs for a dotted land 22a removal "
+        "if party already has 15 yrs webland/ror?"
+    )
+    stage7_hits = search_stage7(dotted_query, limit=5, as_of_date=date(2026, 12, 1))
+    assert stage7_hits
+    assert any(
+        "Multiple documents shall not be insisted upon" in re.sub(r"\s+", " ", hit["content"])
+        and "Record of Rights" in re.sub(r"\s+", " ", hit["content"])
+        for hit in stage7_hits
+    )
+    rag_hits = search_legal_knowledge(dotted_query, limit=5, as_of_date=date(2026, 12, 1))
+    assert rag_hits
+    assert "REV01-LANAOLAND" in f"{rag_hits[0].section_or_rule} {rag_hits[0].authority_citation}"
+    assert "Multiple documents shall not be insisted upon" in re.sub(r"\s+", " ", rag_hits[0].content)
+
+    local_dotted = process_chat_message(session, dotted_query)
+    assert local_dotted.intent == "LEGAL_QUERY"
+    assert local_dotted.reply.startswith("**Direct Answer:** **No**")
+    assert "REV01-LANAOLAND" in local_dotted.reply
+
+    # 3. G.O.Ms.No. 1129 dt. 13.06.2005 is superseded by G.O.Ms.No. 395 dt. 26.11.2014 in RAG metadata/ranking
+    part_hits = search_stage7("current partition deed family stamp duty rate G.O.Ms.No. 395", limit=5, as_of_date=date(2026, 12, 1))
+    assert part_hits
+    assert "395" in f"{part_hits[0]['title']} {part_hits[0]['content']}"
+    hist_hits = search_stage7(
+        "G.O.Ms.No. 1129 partition family",
+        limit=5,
+        as_of_date=date(2026, 12, 1),
+        include_superseded=True,
+    )
+    assert any("G.O.Ms.No. 395" in hit["sro_guidance"] for hit in hist_hits)
+

@@ -262,6 +262,7 @@ def _get_user_charge(
         any(a in book1_majors for a in aliases)
         or instrument_code in book1_majors
         or instrument_code.startswith(book1_prefixes)
+        or any(alias.startswith(book1_prefixes) for alias in aliases)
         or instrument_code == "41_03"
     )
     is_book34 = (
@@ -317,10 +318,55 @@ def _get_user_charge(
             extra_charge = Decimal(str(extra_sheets)) * Decimal("5")
 
         total = base_charge + extra_charge
-        detail = f"Rs.{base_charge} (up to 10 sheets) [{citation}]"
+        detail = f"Rs.{base_charge} (up to 10 sheets)"
+        if extra_sheets > 0:
+            detail += f" + Rs.{extra_charge} ({extra_sheets} extra sheets)"
+        detail += f" [{citation}]"
         return total, detail
 
     return Decimal("0"), "N/A"
+
+
+def calculate_user_charges(
+    sheet_count: int = 10,
+    deed_category: Optional[str] = None,
+) -> dict:
+    """
+    Calculate standalone CARD computer/scanning user charges under
+    G.O.Ms.No. 192, Revenue (Regn-I) Dept., dt. 25.04.2023.
+
+    When deed_category is None, returns both statutory slabs:
+      - Book-I Major Deeds / Art. 42(e),(g) POA: Rs.500 (<=10 sheets) + Rs.10/extra sheet
+      - Book-III/IV Deeds, Leases, Mortgages, Agreements: Rs.100 (<=10 sheets) + Rs.10/extra sheet
+    """
+    sheets = max(1, min(int(sheet_count), 500))
+    extra_sheets = max(0, sheets - 10)
+    per_extra = Decimal("10")
+    extra_fee = Decimal(str(extra_sheets)) * per_extra
+    book1_base = Decimal("500")
+    book34_base = Decimal("100")
+    book1_total = book1_base + extra_fee
+    book34_total = book34_base + extra_fee
+
+    cat = deed_category.upper() if deed_category else None
+    selected_total = (
+        book1_total if cat == "BOOK1"
+        else (book34_total if cat == "BOOK34" else None)
+    )
+    return {
+        "sheet_count": sheets,
+        "included_sheets": 10,
+        "extra_sheets": extra_sheets,
+        "per_extra_sheet": per_extra,
+        "extra_charge": extra_fee,
+        "book1_base": book1_base,
+        "book1_total": book1_total,
+        "book34_base": book34_base,
+        "book34_total": book34_total,
+        "deed_category": cat,
+        "selected_total": selected_total,
+        "citation": "G.O.Ms.No. 192, Revenue (Regn-I), dt. 25.04.2023",
+    }
 
 
 def calculate_deed_duty(
@@ -496,6 +542,7 @@ def calculate_lease_duty(
     execution_date: Optional[date] = None,
     sheet_count: int = 10,
     advance_is_refundable: Optional[bool] = None,
+    total_rent: Optional[Decimal] = None,
 ) -> DutyBreakdown:
     """
     Deterministic AP Lease Duty & Registration Fee Calculator (Article 31, G.O.Ms.No. 588 dt. 04.12.2013).
@@ -506,10 +553,12 @@ def calculate_lease_duty(
     deposit clarification per C&IG Memo S1/4813/2008 & Memo CCRA1/13429/2008.
     """
     exec_d = execution_date or date.today()
-    aar = monthly_rent * Decimal("12")
-    total_rent = monthly_rent * Decimal(str(duration_months))
+    actual_total_rent = total_rent if (total_rent is not None and total_rent > Decimal("0")) else (monthly_rent * Decimal(str(duration_months)))
+    aar = (monthly_rent * Decimal("12")) if monthly_rent > Decimal("0") else (
+        actual_total_rent * Decimal("12") / Decimal(str(max(1, duration_months)))
+    )
     code = "LEASE_PERPETUAL" if duration_months > 360 else "LEASE"
-    subtype = (property_subtype or "ALL").upper()
+    subtype = "ALL" if duration_months < 12 else (property_subtype or "ALL").upper()
     breakdown = calculate_deed_duty(
         session=session,
         instrument_code=code,
@@ -520,7 +569,7 @@ def calculate_lease_duty(
         property_subtype=subtype,
         lease_months=duration_months,
         annual_rent=aar,
-        total_rent=total_rent,
+        total_rent=actual_total_rent,
         sheet_count=sheet_count,
     )
     if breakdown.status != "OK":

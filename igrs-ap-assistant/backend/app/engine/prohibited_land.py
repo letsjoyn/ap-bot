@@ -70,10 +70,10 @@ def check_prohibited_land(
             village=village,
             district=district,
             statutory_directive=(
-                "This prototype has no production-approved Section 22-A registry. "
-                "Do not infer that the property is clear or registerable."
+                "The offline knowledge base is not a production-approved Section 22-A registry. "
+                "Do not infer that the property is clear or registerable; verify it using the official Section 22-A search at https://registration.ap.gov.in."
             ),
-            legal_citation="Section 22-A lookup unavailable: no approved registry configured.",
+            legal_citation="Section 22-A lookup unavailable: consult the official AP Registration search at https://registration.ap.gov.in.",
             remarks="No production clearance is provided by this prototype.",
         )
 
@@ -129,8 +129,9 @@ def check_prohibited_land(
             village=village,
             district=district,
             statutory_directive=(
-                "No matching record was found in this prototype's limited index. Absence from this index is not proof that the property is clear or registerable."
+                "No matching record was found in the offline knowledge base. This is not proof that the property is clear or registerable. "
+                "Check the official Section 22-A search at https://registration.ap.gov.in."
             ),
-            legal_citation="The Registration Act, 1908 (Section 22-A lookup; no clearance provided)",
-            remarks="No matching record in this index; official verification is still required.",
+            legal_citation="The Registration Act, 1908 (Section 22-A lookup; no clearance provided); official AP search: https://registration.ap.gov.in",
+            remarks="No matching record in the offline knowledge base; official verification is still required.",
         )

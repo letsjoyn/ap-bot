@@ -11,6 +11,50 @@ Validates that:
 from backend.app.engine.legal_search import search_legal_knowledge, get_verbatim_section
 
 
+def test_chit_fund_prompt_retrieves_sections_13_and_20():
+    query = "chit fund firm has 3 partners vs 4 partners, max total chit amount allowed? also foreman security?"
+    results = search_legal_knowledge(query, limit=5, domain="chit_funds")
+    locators = " ".join(result.section_or_rule for result in results)
+    contents = " ".join(result.content for result in results)
+    assert "Section 13" in locators
+    assert "Section 20" in locators
+    assert "Three partners" in contents or "Three partners" in contents.title()
+    assert "bank" in contents.lower() and "foreman" in contents.lower()
+
+
+def test_chit_funds_domain_never_falls_back_to_legacy_stamp_act_index(tmp_path, monkeypatch):
+    import backend.app.engine.legal_search as legal_search
+
+    index_path = tmp_path / "stage7.db"
+    index_path.touch()
+    monkeypatch.setattr(legal_search, "INDEX_DB_PATH", index_path)
+    monkeypatch.setattr(legal_search, "search_stage7", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        legal_search,
+        "_search_legacy_legal_knowledge",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("legacy index must not be queried")),
+    )
+
+    results = search_legal_knowledge("chit fund partners maximum", domain="chit_funds")
+    assert len(results) == 1
+    assert "2019" in results[0].title
+    assert "₹18,00,000" in results[0].content
+    assert results[0].review_status == "PENDING_REVIEW"
+
+
+def test_chit_funds_2019_amendment_overlay_distinguishes_2008_baseline():
+    results = search_legal_knowledge(
+        "partnership with 2 partners chit limit and foreman commission", domain="chit_funds"
+    )
+    amendment = next(result for result in results if "2019" in result.title)
+    assert "₹3,00,000 for each partner" in amendment.content
+    assert "₹18,00,000" in amendment.content
+    assert "up to 7%" in amendment.content
+    assert "older 2008-era BSR" in amendment.content
+    assert "Act No. 41 of 2019" in amendment.authority_citation
+    assert amendment.review_status == "PENDING_REVIEW"
+
+
 def test_search_section_22a():
     results = search_legal_knowledge("Section 22-A")
     assert len(results) > 0

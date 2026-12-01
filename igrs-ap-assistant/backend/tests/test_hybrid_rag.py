@@ -55,6 +55,43 @@ def _create_source_database(path):
     connection.close()
 
 
+def test_toc_candidate_filter_rejects_index_pages_not_legal_text():
+    assert hybrid_rag._is_toc_candidate(
+        "Contents", "Section 22-A ........ 10\nArticle 14 ........ 24\nRule 38 ........ 51"
+    )
+    assert hybrid_rag._is_toc_candidate(
+        "Index", "Documents compulsorily registerable .... 10\nRectification deeds .... 215\nCancellation deeds .... 369"
+    )
+    assert not hybrid_rag._is_toc_candidate(
+        "Section 22-B procedure",
+        "The registering officer shall verify the Webland record and claimant identity.\n"
+        "Where a required record is unavailable, follow the stated exception procedure.",
+    )
+
+
+def test_stage7_builder_excludes_toc_pages_from_legal_index(tmp_path, monkeypatch):
+    source_db = tmp_path / "source_staging.db"
+    index_db = tmp_path / "stage7.db"
+    manifest_path = tmp_path / "manifest.json"
+    _create_source_database(source_db)
+    toc_text = "Section 22-A ........ 10\\nArticle 14 ........ 24\\nRule 38 ........ 51"
+    connection = sqlite3.connect(source_db)
+    connection.execute(
+        "UPDATE legal_provisions SET heading=?, content=?, content_sha256=? WHERE id=?",
+        ("Contents", toc_text, hashlib.sha256(toc_text.encode("utf-8")).hexdigest(), "p-section"),
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(hybrid_rag, "INDEX_DB_PATH", index_db)
+
+    manifest = hybrid_rag.build_stage7_index(source_db, index_db, manifest_path)
+
+    assert manifest["generated_records"] == 6
+    assert manifest["indexed_records"] == 3
+    assert manifest["excluded_counts"]["toc_candidate"] == 1
+    assert hybrid_rag.search_stage7("Section 22-A assigned land", limit=5) == []
+
+
 def test_stage7_builder_filters_privacy_and_preserves_review_metadata(tmp_path, monkeypatch):
     source_db = tmp_path / "source_staging.db"
     index_db = tmp_path / "stage7.db"

@@ -253,8 +253,45 @@ def test_system_status_endpoint():
     res = client.get("/api/system-status")
     assert res.status_code == 200
     status = res.json()
-    assert status["status"] == "OPERATIONAL"
-    assert status["production_ready"] is True
-    assert status["chroma_vectors"] >= 0
     assert status["verified_rates"] > 0
-    assert "VERIFIED" in status["data_notice"]
+    assert status["chroma_vectors"] >= 0
+    assert status["total_rates"] == status["verified_rates"] + status["pending_review_rates"]
+    # Seeded dataset surfaces the 2 provisional G.O.Ms.No. 478 PENDING_REVIEW rows cleanly
+    assert status["pending_review_rates"] == 2
+    assert status["pending_review_codes"] == [
+        "04_02_AGRI_INTESTATE_GT_10L",
+        "04_02_AGRI_INTESTATE_LE_10L",
+    ]
+    assert status["status"] == "LOCAL_DEMO"
+    assert status["production_ready"] is False
+    assert "unverified" in status["data_notice"]
+
+    # When only VERIFIED rows exist, status accurately promotes to OPERATIONAL / production_ready=True
+    clean_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CleanSession = sessionmaker(bind=clean_engine)
+    create_tables(clean_engine)
+    s = CleanSession()
+    seed_all(s, SEEDS_DIR)
+    s.query(DutyRate).filter(DutyRate.verification_status != "VERIFIED").delete(synchronize_session=False)
+    s.commit()
+    s.close()
+
+    def override_clean():
+        sess = CleanSession()
+        try:
+            yield sess
+        finally:
+            sess.close()
+
+    app.dependency_overrides[get_session] = override_clean
+    try:
+        clean_res = client.get("/api/system-status")
+        assert clean_res.status_code == 200
+        clean_status = clean_res.json()
+        assert clean_status["pending_review_rates"] == 0
+        assert clean_status["pending_review_codes"] == []
+        assert clean_status["status"] == "OPERATIONAL"
+        assert clean_status["production_ready"] is True
+        assert "VERIFIED" in clean_status["data_notice"]
+    finally:
+        app.dependency_overrides[get_session] = override_get_session

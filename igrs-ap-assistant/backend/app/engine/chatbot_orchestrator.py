@@ -24,6 +24,7 @@ from backend.app.engine.duty_calculator import (
     CODE_ALIASES,
     calculate_deed_duty,
     calculate_lease_duty,
+    calculate_user_charges,
     compare_historical_vs_current,
     DutyBreakdown,
     _get_user_charge,
@@ -166,24 +167,56 @@ def parse_consideration_and_mv(text: str) -> tuple[Decimal, Decimal]:
 
 
 def parse_rupee_shares(text: str) -> list[Decimal]:
-    """Extract individual share values from partition prompts like 'splitting 90L into 40L, 30L and 20L shares'."""
+    """Extract values only when the prompt explicitly identifies partition shares."""
     cleaned = _strip_dates_and_commas(text)
-    m_into = re.search(r"\binto\b(.+)", cleaned, re.IGNORECASE)
-    if m_into:
-        tail_shares = parse_all_rupee_amounts(m_into.group(1))
-        if len(tail_shares) >= 2:
-            return tail_shares
-    all_amts = parse_all_rupee_amounts(cleaned)
+
+    def share_amounts(segment: str) -> list[Decimal]:
+        amounts: list[Decimal] = []
+        for match in _AMOUNT_TOKEN_RE.finditer(segment):
+            prefix = segment[max(0, match.start() - 14):match.start()]
+            if (
+                re.search(r"(?:flat|fixed|fee|cap)\s*$", prefix, re.IGNORECASE)
+                or _is_non_property_value_amount(segment, match.end())
+            ):
+                continue
+            amounts.extend(parse_all_rupee_amounts(match.group(0)))
+        return amounts
+
+    def drop_sum_if_present(amounts: list[Decimal]) -> list[Decimal]:
+        if len(amounts) >= 3 and amounts[0] == sum(amounts[1:]):
+            return amounts[1:]
+        if len(amounts) >= 3 and amounts[-1] == sum(amounts[:-1]):
+            return amounts[:-1]
+        return amounts
+
+    # Isolate the factual premise before trick/comparison question clauses (e.g. "— is duty charged on Rs.50L or Rs.30L?")
+    premise = re.split(
+        r"\s*(?:—|--|\?|\b(?:is\s+duty|is\s+stamp\s+duty|will\s+duty|whether\s+duty|should\s+duty)\b)",
+        cleaned,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+
+    m_into = re.search(r"\binto\b(.+)", premise, re.IGNORECASE)
+    if m_into and re.search(r"\b(?:shares?|parts?|co-?parceners?)\b", m_into.group(1), re.IGNORECASE):
+        amounts = drop_sum_if_present(share_amounts(m_into.group(1)))
+        if len(amounts) >= 2:
+            return amounts
+
+    if re.search(r"\bshares?\b", premise, re.IGNORECASE):
+        amounts = drop_sum_if_present(share_amounts(premise))
+        if len(amounts) >= 2:
+            return amounts
+
+    all_amts = share_amounts(cleaned)
     if len(all_amts) >= 3 and all_amts[0] == sum(all_amts[1:]):
         return all_amts[1:]
-    if len(all_amts) >= 2 and not (len(all_amts) == 2 and all_amts[0] == all_amts[1]):
-        return all_amts
     return []
 
 
 def parse_sheet_count(text: str) -> int:
-    """Extract explicit page/sheet counts (e.g. '14 pages', '12 sheets'); default 10."""
-    m = re.search(r"\b(\d{1,3})\s*(?:pages?|pgs?|sheets?)\b", text, re.IGNORECASE)
+    """Extract explicit page/sheet counts (e.g. '14 pages', '14-page', '12 sheets'); default 10."""
+    m = re.search(r"\b(\d{1,3})[\s\-]*(?:pages?|pgs?|sheets?)\b", text, re.IGNORECASE)
     if not m:
         return 10
     return max(1, min(int(m.group(1)), 500))
@@ -255,19 +288,20 @@ def parse_date_from_text(text: str) -> date:
 
 def parse_relative_execution_date(text: str) -> date | None:
     """Parse relative delay phrases like '9 months back', '4 months 18 days ago' into an execution date."""
+    from datetime import timedelta
+    from dateutil.relativedelta import relativedelta
+
     t = text.lower()
-    # 'X months Y days ago/back'
-    m = re.search(r"(\d+)\s*months?\s*(?:and\s*)?(\d+)?\s*days?\s*(?:ago|back)\b", t)
+    # Subtract days first, then months so adding 4 months forward preserves exact late days across 30/31-day boundaries.
+    m = re.search(r"(\d+)\s*months?\s*(?:and\s*)?(\d+)\s*days?\s*(?:ago|back)\b", t)
     if m:
-        from dateutil.relativedelta import relativedelta
         months = int(m.group(1))
-        days = int(m.group(2)) if m.group(2) else 0
-        return (date.today() - relativedelta(months=months, days=days))
+        days = int(m.group(2))
+        return (date.today() - timedelta(days=days)) - relativedelta(months=months)
     # 'X months ago/back'
     m2 = re.search(r"(\d+)\s*months?\s*(?:ago|back)\b", t)
     if m2:
-        from dateutil.relativedelta import relativedelta
-        return (date.today() - relativedelta(months=int(m2.group(1))))
+        return date.today() - relativedelta(months=int(m2.group(1)))
     return None
 
 
@@ -362,7 +396,7 @@ def parse_monthly_rent(text: str) -> Decimal:
     patterns = (
         r"(?:monthly\s+rent|rent\s+per\s+month|rent\s*/\s*month)\s*(?:is|of|:|@|at)?\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\b",
         r"(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\s*(?:monthly\s+rent|monthly|per\s+month|/\s*month|/\s*mo|p\.?\s*m\.?)(?:\s+rent)?\b",
-        r"(?:rent)\s*(?:is|of|:|@|at)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\b",
+        r"(?<!total\s)(?<!aggregate\s)\brent\s*(?:is|of|:|@|at)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\b",
     )
     for pat in patterns:
         match = re.search(pat, cleaned, re.IGNORECASE)
@@ -371,6 +405,37 @@ def parse_monthly_rent(text: str) -> Decimal:
             suffix = (match.group(2) or "").lower()
             return amount * _UNIT_SCALE.get(suffix, Decimal("1"))
     return Decimal("0")
+
+
+def parse_total_rent(text: str) -> Decimal:
+    cleaned = strip_numeric_commas(text)
+    patterns = (
+        r"(?:total\s+rent|aggregate\s+rent)\s*(?:is|of|:|@|at)?\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\b",
+        r"(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(crores?|cr|lakhs?|l|k)?\s*(?:total\s+rent|aggregate\s+rent)\b",
+    )
+    for pat in patterns:
+        match = re.search(pat, cleaned, re.IGNORECASE)
+        if match:
+            amount = Decimal(match.group(1))
+            suffix = (match.group(2) or "").lower()
+            return amount * _UNIT_SCALE.get(suffix, Decimal("1"))
+    return Decimal("0")
+
+
+def _requested_fee_component(text: str) -> Optional[str]:
+    """Identify when the user asks specifically about TD, RF, SD, or User Charges."""
+    t = text.lower()
+    if any(k in t for k in ("total fee", "total payable", "total charges", "total duty", "all charges", "how much total")):
+        return None
+    if re.search(r"\b(?:transfer\s+duty|td)\b", t):
+        return "TD"
+    if re.search(r"\b(?:registration\s+fee|reg\.?\s*fee|rf)\b", t):
+        return "RF"
+    if re.search(r"\b(?:user\s+charges?|scanning\s+charges?)\b", t):
+        return "UC"
+    if re.search(r"\b(?:stamp\s+duty|sd)\b", t) and "transfer" not in t and "registration" not in t:
+        return "SD"
+    return None
 
 
 def parse_lease_advance(text: str) -> Decimal:
@@ -606,22 +671,34 @@ def detect_deed_code(text: str) -> tuple[str, str]:
             return "04_01", "PARTITION_OTHER"
         return "04_02", "PARTITION_FAMILY"
 
+    # Explicit attorney instruments (without agreement of sale / development agreement) take precedence over generic transfer verbs, Gift, and Settlement.
+    has_combo_agreement = any(
+        k in t for k in ("development agreement", "dagpa", "agpa", "agreement of sale", "sale agreement")
+    )
+    is_gpa_instrument = bool(re.search(r"\b(?:poa|gpa|spa)\b|power[\s-]+of[\s-]+attorney", t)) and not has_combo_agreement
+    if is_gpa_instrument:
+        if re.search(r"\b(?:for\s+consideration|for\s+value|consideration\s+paid)\b", t):
+            return "41_03", "POWER_CONSIDERATION"
+        if _FAMILY_REL_RE.search(t) or re.search(r"\b(?:family|blood)\b", t):
+            return "09_05", "GPA_FAMILY"
+        return "09_04", "GPA_SELL"
+
     # 2. Family transfer heuristics (e.g. "dad gifting house to daughter", "giving my land to my son")
     is_family = bool(_FAMILY_REL_RE.search(t))
     is_giving = any(g in t for g in ["giving", "give", "gift", "gifting", "settle", "settling", "transfer", "transferring", "hand over", "handing over", "bequeath"])
     is_panchayat = any(k in t for k in ["village panchayat", "gram panchayat", "panchayat", "village", "rural"]) or bool(re.search(r"\bgp\b", t))
     
-    if (is_giving and is_family) or "gift to" in t or "settle on" in t:
+    if ((is_giving and is_family) or "gift to" in t or "settle on" in t) and not is_gpa_instrument:
         if is_panchayat:
             return "03_05", "GIFT_RELATIVE"
         return "03_06", "GIFT_RELATIVE"
-    if "gift" in t:
+    if "gift" in t and not is_gpa_instrument:
         if re.search(r"\b(?:others?|non-relative|friend)\b", t):
             return "03_07", "GIFT_OTHER"
         if is_panchayat:
             return "03_05", "GIFT_RELATIVE"
         return "03_06", "GIFT_RELATIVE"
-    if "settlement" in t:
+    if "settlement" in t and not is_gpa_instrument:
         if (
             re.search(r"\bothers?\b", t)
             or any(ex in t for ex in ("step-mother", "stepmother", "great-grand", "great grand", "would-be", "prospective wife"))
@@ -640,7 +717,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
         return "05_02", "RELEASE_WITHOUT_CONSID"
     if "exchange" in t:
         return "06_01", "EXCHANGE"
-    if "lease" in t or "tenancy" in t or "rent agreement" in t or "rental agreement" in t:
+    if re.search(r"\bleases?\b", t) or "tenancy" in t or "rent agreement" in t or "rental agreement" in t:
         return "LEASE", "LEASE"
     if "agreement of sale" in t or "sale agreement" in t or "agpa" in t:
         if "without possession" in t or "without poss" in t:
@@ -648,7 +725,9 @@ def detect_deed_code(text: str) -> tuple[str, str]:
         if "gpa" in t:
             return "01_11", "AGPA"
         return "01_02", "SALE_AGREEMENT_WITH_POSSESSION"
-    if "power of attorney" in t or "gpa" in t:
+    if any(term in t for term in ("power of attorney", "gpa", "poa")):
+        if "consideration" in t or "for value" in t:
+            return "41_03", "POWER_CONSIDERATION"
         if any(r in t for r in ["family", "blood"]):
             return "09_05", "GPA_FAMILY"
         return "09_04", "GPA_SELL"
@@ -795,6 +874,48 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
         lines.append("\nCARD User Charges (`G.O.Ms.No. 192 dt. 25.04.2023`): **₹500** for Book-I transfers (up to 10 sheets), **₹100** for Mortgages/Leases/Books III–IV.")
         return ChatResponse(reply="\n".join(lines), intent="DEED_SCHEDULE")
 
+    # ==============================================================
+    # 0.5. INTENT: Standalone CARD User Charges Lookup (G.O.Ms.No. 192)
+    # ==============================================================
+    _is_user_charge_query = (
+        any(k in t_lower for k in ("user charge", "user charges", "scanning charge", "scanning charges", "extra sheet", "extra sheets", "extra page", "extra pages"))
+        and parse_rupee_amount(text) == Decimal("0")
+        and parse_monthly_rent(text) == Decimal("0")
+        and parse_total_rent(text) == Decimal("0")
+        and not any(excl in t_lower for excl in ("challan", "refund", "marriage", "41-a", "41a", "aadhaar", "aadhar", "delay", "time barred"))
+    )
+    if _is_user_charge_query:
+        sheet_n = parse_sheet_count(text)
+        explicit_book1 = any(k in t_lower for k in ("sale deed", "gift deed", "settlement", "partition", "release deed", "exchange deed", "agpa", "dagpa", "book-1", "book 1", "book i"))
+        explicit_book34 = any(k in t_lower for k in ("mortgage", "lease", "will", "book-3", "book 3", "book iii", "book-4", "book 4", "book iv", "rent agreement"))
+        uc_cat = "BOOK1" if explicit_book1 and not explicit_book34 else ("BOOK34" if explicit_book34 and not explicit_book1 else None)
+        uc = calculate_user_charges(sheet_count=sheet_n, deed_category=uc_cat)
+        extra_note = (
+            f"base covers 10 sheets + **{uc['extra_sheets']} extra sheets** × ₹10.00 = **+{format_inr(uc['extra_charge'])}**"
+            if uc["extra_sheets"] > 0
+            else "within the base **10-sheet** limit (₹0.00 extra-sheet fee)"
+        )
+        if uc_cat == "BOOK1":
+            direct_ans = f"**Direct Answer:** For a **{uc['sheet_count']}-page** Book-I major document, CARD User Charges are **{format_inr(uc['book1_total'])}** ({extra_note}) under `{uc['citation']}`."
+        elif uc_cat == "BOOK34":
+            direct_ans = f"**Direct Answer:** For a **{uc['sheet_count']}-page** Book-III/IV, Lease, Mortgage, or Agreement document, CARD User Charges are **{format_inr(uc['book34_total'])}** ({extra_note}) under `{uc['citation']}`."
+        else:
+            direct_ans = (
+                f"**Direct Answer:** Under `{uc['citation']}` ({extra_note}), CARD User Charges for a **{uc['sheet_count']}-page** document depend on deed category:\n"
+                f"- **Book-I Major Deeds** (Sale, Gift, Settlement, Partition, Release, Exchange, POA Art. 42(e)/(g)): **{format_inr(uc['book1_total'])}**\n"
+                f"- **Book-III/IV Deeds, Leases, Mortgages & Agreements:** **{format_inr(uc['book34_total'])}**"
+            )
+        reply = (
+            f"### CARD Computer / Scanning User Charges (`{uc['sheet_count']}` Sheets)\n\n"
+            f"{direct_ans}\n\n"
+            "| Document Category | Base Fee (≤ 10 Sheets) | Extra Sheets (> 10 @ ₹10/sheet) | Total User Charges |\n"
+            "| :--- | ---: | ---: | ---: |\n"
+            f"| **Book-I Major Deeds** (Sale, Gift, Settlement, Partition, Release, Exchange, POA 42(e)/(g)) | {format_inr(uc['book1_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} sheets) | **{format_inr(uc['book1_total'])}** |\n"
+            f"| **Book-III/IV, Leases, Mortgages & Agreements** | {format_inr(uc['book34_base'])} | {format_inr(uc['extra_charge'])} ({uc['extra_sheets']} sheets) | **{format_inr(uc['book34_total'])}** |\n\n"
+            f"**Authority:** `{uc['citation']}`"
+        )
+        return ChatResponse(reply=reply, intent="USER_CHARGES")
+
     legal_question_markers = (
         "eligible", "eligibility", "qualify", "qualifies", "exempt", "exemption",
         "excluded", "exclude", "family definition", "definition of family",
@@ -822,12 +943,105 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
     _can_classification = bool(re.match(r"^(?:can\s+a|does\s+a|is\s+a)\b", t_lower) and not _has_amt_for_legal)
     _41a_proc_legal = ("41-a" in t_lower or "41a" in t_lower) and any(k in t_lower for k in ("penalty", "limitation", "fraud", "appeal", "years", "times", "notice")) and not any(k in t_lower for k in ("compare", "vs now", "vs today", "historical"))
     _rectification_classification = "rectification" in t_lower and any(
-        term in t_lower for term in ("fresh sale", "just 1000", "fee or", "stamp duty", "survey number", "boundar")
+        term in t_lower for term in ("fresh sale", "just 1000", "fee or", "stamp duty", "survey number", "boundar", "door number", "house number", "plot number")
+    )
+    _dotted_lands_question = "dotted" in t_lower and any(
+        term in t_lower for term in ("ror", "record of rights", "proof", "possession", "deletion", "22a", "22-a")
+    )
+    _chit_fund_question = "chit" in t_lower and any(
+        term in t_lower for term in ("fund", "business", "partner", "foreman", "security", "commission", "discount")
+    )
+    _collector_layout_question = (
+        any(term in t_lower for term in ("unauthorized layout", "unauthorised layout", "unapproved layout"))
+        and any(term in t_lower for term in ("collector", "memo", "mro"))
     )
     is_legal_question = bool(
         _sec56_legal or _can_classification or _41a_proc_legal or _rectification_classification
+        or _dotted_lands_question or _chit_fund_question or _collector_layout_question
         or any(marker in t_lower for marker in legal_question_markers)
     )
+
+    unilateral_cancel_query = (
+        "cancel" in t_lower
+        and any(term in t_lower for term in ("sale deed", "agpa", "agreement"))
+        and any(term in t_lower for term in ("seller alone", "without buyer", "buyer consent", "unilateral", "came alone"))
+    )
+    if unilateral_cancel_query:
+        return ChatResponse(
+            reply=(
+                "**Direct Verdict:** **No** — the seller cannot unilaterally cancel a registered sale deed or two-party AGPA without the buyer's consent or a competent civil-court order. "
+                "The registering officer should refuse a unilateral cancellation presented in those circumstances.\n\n"
+                "**Authority:** Registration Rule `26(i)(k)` and C&IG Circular Memo `RC.No.General/Can/18492/2009`. Verify the instrument and any applicable court order before acting."
+            ),
+            intent="LEGAL_QUERY",
+        )
+
+    if "telangana" in t_lower or "hyderabad" in t_lower:
+        return ChatResponse(
+            reply=(
+                "**Direct Answer:** This assistant covers **Andhra Pradesh (IGRS AP) rules only** and does not provide Telangana rates. "
+                "Please consult the Telangana Registration & Stamps Department for the current Hyderabad schedule."
+            ),
+            intent="OUT_OF_SCOPE",
+        )
+
+
+    marriage_fee_query = "marriage" in t_lower and any(
+        term in t_lower for term in ("registration fee", "reg fee", "outside office", "holiday", "search", "certified copy", "new hindu")
+    )
+    if marriage_fee_query:
+        return ChatResponse(
+            reply=(
+                "### Hindu Marriage Registration Fees (Andhra Pradesh)\n\n"
+                "**Direct Answer:** The schedule cited for Hindu marriage services sets registration at **₹500**, registration outside the office at **₹5,000**, and registration on a public holiday at **₹5,000**. Search and certified-copy charges are **₹100** each.\n\n"
+                "| Service | Fee | Authority |\n|---|---:|---|\n"
+                "| Marriage registration | ₹500 | G.O.Ms.No. 609, Revenue (Regn-II), dt. 22.12.2023 |\n"
+                "| Outside-office registration (Rule 21) | ₹5,000 | G.O.Ms.No. 609, Revenue (Regn-II), dt. 22.12.2023 |\n"
+                "| Public-holiday registration | ₹5,000 | G.O.Ms.No. 609, Revenue (Regn-II), dt. 22.12.2023 |\n"
+                "| Search (current or each additional year) | ₹100 | G.O.Ms.No. 609, Revenue (Regn-II), dt. 22.12.2023 |\n"
+                "| Certified copy (other records) | ₹100 | G.O.Ms.No. 609, Revenue (Regn-II), dt. 22.12.2023 |"
+            ),
+            intent="RATE_LOOKUP",
+        )
+
+
+    gift_transfer_terms = any(term in t_lower for term in ("gift", "gifting", "gift deed"))
+    recipient_known = bool(_FAMILY_REL_RE.search(t_lower)) or any(
+        term in t_lower for term in ("non-relative", "non relative", "not a relative", "friend", "stranger", "unrelated")
+    )
+    gift_value = parse_rupee_amount(text)
+    jurisdiction_terms = ("panchayat", "rural", "municipality", "municipal", "corporation", "corp", "village", "gp", "town")
+    gift_missing = []
+    if not recipient_known:
+        gift_missing.append("recipient relationship (relative under Section 56(2) or non-relative)")
+    if not any(term in t_lower for term in jurisdiction_terms):
+        gift_missing.append("jurisdiction (Gram Panchayat or urban local body)")
+    if gift_transfer_terms and gift_missing and gift_value > 0:
+        return ChatResponse(
+            reply=(
+                f"**Direct Answer:** I can’t select one gift rate from value {format_inr(gift_value)} alone. Please provide the "
+                + " and ".join(gift_missing)
+                + ".\n\nFor a qualifying relative, Stamp Duty is generally **2%** under Art. 29; for a non-relative, the rate is generally **5%**. "
+                "Transfer Duty for a qualifying-relative gift is **0.5% in a Gram Panchayat** or **1.5% in an urban local body**; registration fee is 0.5% subject to its stated minimum/maximum."
+            ),
+            intent="NEED_CLARIFICATION",
+        )
+
+    gpa_query = bool(re.search(r"\b(?:gpa|poa)\b|power[\s-]+of[\s-]+attorney", t_lower))
+    gpa_purpose_known = any(term in t_lower for term in ("consideration", "for sale", "to sell", "to develop", "construction", "development"))
+    if gpa_query and gift_value > 0 and not gpa_purpose_known and not recipient_known:
+        rf_at_value = min(gift_value * Decimal("0.005"), Decimal("20000"))
+        return ChatResponse(
+            reply=(
+                f"### GPA Classification Needed\n\n**Direct Answer:** A GPA for a {format_inr(gift_value)} plot can fall under different Article 42 entries; the purpose and whether the attorney is a family member determine the Stamp Duty. Assuming the amount is the market value:\n\n"
+                "| GPA type | Stamp Duty | Registration Fee at this value |\n|---|---:|---:|\n"
+                f"| Construction / development / sale GPA to a family member (`09_05`) | ₹1,000 fixed | {format_inr(rf_at_value)} (0.5%, max ₹20,000) |\n"
+                f"| GPA to sell immovable property, non-family (`09_04`) | {format_inr(gift_value * Decimal('0.01'))} (1%) | {format_inr(rf_at_value)} (0.5%, max ₹20,000) |\n"
+                f"| GPA for consideration (`41_03`, Art. 42(e)) | {format_inr(gift_value * Decimal('0.04'))} (4%) | {format_inr(rf_at_value)} (0.5%, max ₹20,000) |\n\n"
+                "Please specify whether it is for sale, construction/development, or for consideration, and whether the agent is a family member."
+            ),
+            intent="NEED_CLARIFICATION",
+        )
 
     # Family-transfer questions without a stated value need a clean comparison,
     # not an unstructured RAG excerpt or a guessed calculation.
@@ -1307,7 +1521,7 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
     is_calc_query = not is_legal_question and (
         is_tax_intent
         or (has_amount and has_deed_term)
-        or (detect_deed_code(text)[1] == "LEASE" and parse_monthly_rent(text) > Decimal("0") and parse_lease_months(text) is not None)
+        or (detect_deed_code(text)[1] == "LEASE" and (parse_monthly_rent(text) > Decimal("0") or parse_total_rent(text) > Decimal("0")) and parse_lease_months(text) is not None)
         or (has_dagpa_builder and any(k in t_lower for k in ["sd", "rf", "duty", "fee", "cost", "tax", "cap", "adjustable", "percent", "percentage"]))
         or (any(k in t_lower for k in ["duty", "fee", "cost", "tax", "charge", "charges", "pay", "rate", "rates", "cap", "percent", "percentage", "sd", "rf", "td"]) and has_deed_term and not any(q in t_lower for q in ["what are the rules", "is it legal", "can i register", "can registrar", "prohibited", "section 22-a", "section 22a", "article"]))
     )
@@ -1319,7 +1533,11 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
             and not any(k in t_lower for k in ("debt", "discharge", "annuity"))
         )
         is_sec22b_circ_q = any(k in t_lower for k in ("22-b", "22b", "1730463", "webland", "ptin", "vlt", "iplp", "gramakantam")) and "22-a" not in t_lower and "22a" not in t_lower
-        legal_matches = search_legal_knowledge(text, limit=5)
+        legal_matches = (
+            search_legal_knowledge(text, limit=5, domain="chit_funds")
+            if _chit_fund_question
+            else search_legal_knowledge(text, limit=5)
+        )
         if is_art49_exclusion_q:
             art49_rows = (
                 session.query(DutyRate)
@@ -1439,12 +1657,9 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
                 )
             elif "OCR source" in top.authority_citation and ("freedom fighter" in t_lower or "political sufferer" in t_lower or "freedom fighter" in top.title.lower()):
                 reply = (
-                    f"### Source-based guidance: {top.title}\n\n"
-                    f"The indexed OCR transcription says that an NOC is not required "
-                    f"for a freedom-fighter land assignment once ten years have elapsed, "
-                    f"provided there is no dispute with the Government. It also says the "
-                    f"Collector should verify the assignee's credentials and assignment "
-                    f"date, and that qualifying undisputed entries should be removed from "
+                    f"### Freedom-Fighter Assignment: NOC Guidance\n\n"
+                    f"**Direct Answer:** **No — no NOC is required** for a freedom-fighter land assignment once ten years have elapsed, provided there is no dispute with the Government. "
+                    f"The indexed OCR transcription says the Collector should verify the assignee's credentials and assignment date, and process removal of qualifying undisputed entries from "
                     f"the Section 22-A prohibited list. This is not an automatic self-service "
                     f"deletion; the responsible district authorities must process and verify it.\n\n"
                     f"**Evidence:** {top.authority_citation}\n\n"
@@ -1487,7 +1702,7 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
                     "**Authority:** `IG Procdgs. No. MV1/34372/92, dt. 27.11.1992` & `MV1/20363-A/90, dt. 10.08.1990` (AP Registration & Stamps Diary 2010, pp. 197–198)."
                 )
             elif "settlement" in t_lower and any(k in t_lower for k in ("debt", "discharge", "liabilit", "clear")):
-                shares_or_amts = parse_rupee_shares(text)
+                shares_or_amts = parse_all_rupee_amounts(text, exclude_fee_context=True)
                 split_note = ""
                 if len(shares_or_amts) >= 2:
                     prop_v = max(shares_or_amts)
@@ -1542,18 +1757,36 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
                     "- **Appellate Remedy (`Sec. 41-A(3)`):** Aggrieved party may appeal to the **Chief Controlling Revenue Authority (CCRA)** within **3 months** of the Collector's order.\n\n"
                     "**Authority:** `Section 41-A, Indian Stamp Act 1899 (AP Act 17 of 1986 & S1/24387/2000 dt. 09.09.2002)`; `C&IG AR1/27842/02 dt. 09.05.2003` (AP Diary 2010 & 2024)."
                 )
-            else:
+            elif _dotted_lands_question and any(
+                k in f"{top.content} {top.sro_guidance}".lower()
+                for k in ("multiple documents shall not be insisted upon", "record of rights")
+            ):
+                source_note = top.sro_guidance or top.snippet or top.title
                 reply = (
-                    f"### Source-limited legal information: {top.title}\n\n"
-                    f"**Source:** `{top.authority_citation}`\n\n"
-                    f"{top.sro_guidance}\n\n"
-                    f"```text\n{top.content[:800]}...\n```"
+                    f"**Direct Answer:** **No** — under **Govt. Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I, dt. 23.03.2022** "
+                    f"(Paras 5–7 read with **Section 4(3)** & **Section 2(a)** of the **A.P. Dotted Lands Act, 2017** and **Section 6** of the AP ROR Act), "
+                    f"an authority cannot insist on multiple proofs where a qualifying **Record of Rights (ROR)** alone traces **12+ years** of continuous possession.\n\n"
+                    f"- **Retrieved Rule:** {source_note}\n\n"
+                    f"**Authority:** `{top.authority_citation}`."
+                )
+            elif ("22-a" in t_lower or "22a" in t_lower) and not _dotted_lands_question:
+                reply = (
+                    "**Direct Answer:** Section 22-A addresses specified categories of prohibited property, including **Assigned Lands** and other categories covered by the Act and valid notifications. "
+                    "Whether a particular parcel is covered depends on the applicable statutory category and notification; this excerpt alone does not establish parcel status. "
+                    "Verify the original Act and relevant notification before acting."
+                )
+            else:
+                source_note = top.sro_guidance or top.snippet or top.title
+                reply = (
+                    f"**Direct Answer:** The retrieved source addresses this topic, but does not by itself resolve every fact in your question. "
+                    f"It states: {source_note}\n\n"
+                    f"**Source:** `{top.authority_citation}`. Confirm the current original Act, Rule, Government Order, or circular before taking official action."
                 )
             return ChatResponse(
                 reply=reply, intent="LEGAL_QUERY",
                 legal_docs=[m.model_dump() for m in legal_matches]
             )
-        if any(k in t_lower for k in ("circular", "22-b", "22b", "22-a", "22a", "webland", "ptin", "vlt", "section ", "article ")):
+        if not _chit_fund_question and any(k in t_lower for k in ("circular", "22-b", "22b", "22-a", "22a", "webland", "ptin", "vlt", "section ", "article ")):
             return ChatResponse(
                 reply="**Direct Answer:** Matching circular not found in index for the specified statutory reference or entities.",
                 intent="LEGAL_NOT_FOUND",
@@ -1580,6 +1813,43 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
     exec_d = parse_date_from_text(text)
     code, alias = detect_deed_code(text)
     area = detect_area_type(text)
+    ancestral_agri_intestate = (
+        alias in {"PARTITION_FAMILY", "PARTITION_OTHER"}
+        and "ancestral" in t_lower
+        and any(term in t_lower for term in ("agricultural", "agri land", "farm land"))
+        and any(term in t_lower for term in ("without will", "no will", "intestate", "died without a will"))
+    )
+    if alias in {"PARTITION_FAMILY", "PARTITION_OTHER"} and user_provided_amount and not ancestral_agri_intestate:
+        given_shares = parse_rupee_shares(text)
+        equal_split_stated = bool(
+            re.search(r"\b\d+\s*(?:brothers?|sisters?|co-?parceners?|shares?|persons?|parts?|members?)\b", t_lower)
+            and any(term in t_lower for term in ("equal", "equally", "evenly"))
+        )
+        if len(given_shares) < 2 and not equal_split_stated:
+            return ChatResponse(
+                reply=(
+                    f"**Direct Answer:** I can’t calculate partition duty on the full {format_inr(val)} amount: Article 40 charges Stamp Duty on the Value of Separated Shares (VSS), "
+                    "which excludes the largest share. Please provide each share value or state how many equal shares there are.\n\n"
+                    "Also confirm whether this is qualifying ancestral agricultural-land succession covered by `G.O.Ms.No. 478, dt. 05.12.2025` (the reported concessional fixed-duty entry); that exception must be checked before a standard Art. 40 estimate."
+                ),
+                intent="NEED_CLARIFICATION",
+            )
+    if alias == "SALE" and user_provided_amount and exec_d < date(2014, 11, 26):
+        has_historical_jurisdiction = any(term in t_lower for term in (
+            "corporation", "corp", "municipality", "municipal", "panchayat", "rural", "cantonment",
+            "selection grade", "special grade", "vijayawada", "vijyawada", "vizag", "visakhapatnam",
+            "guntur", "tirupati", "nellore", "kurnool", "kakinada", "rajahmundry",
+        ))
+        has_property_status = any(term in t_lower for term in ("flat", "apartment", "house", "plot", "land", "site"))
+        if not has_historical_jurisdiction or not has_property_status:
+            return ChatResponse(
+                reply=(
+                    f"**Direct Answer:** I can’t calculate a single historical Sale Deed total for `{exec_d}` without the jurisdiction and whether the property is a flat/apartment. "
+                    "Please specify both. For the cited pre-2014 schedule, the broad alternatives include: Corporation / Selection-Special Grade Municipality (7% SD + 2% TD), "
+                    "Other Municipality / Gram Panchayat (6% SD + 3% TD), and Flat/Apartment (5% SD + 2% TD); the applicable entry depends on the actual classification and effective order."
+                ),
+                intent="NEED_CLARIFICATION",
+            )
     lease_months = None
     lease_monthly_rent = Decimal("0")
     lease_subtype = "ALL"
@@ -1587,34 +1857,61 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
     if alias == "LEASE":
         lease_months = parse_lease_months(text)
         lease_monthly_rent = parse_monthly_rent(text)
+        lease_total_rent = parse_total_rent(text)
+        if lease_monthly_rent <= 0 and lease_total_rent > 0 and lease_months and lease_months > 0:
+            lease_monthly_rent = lease_total_rent / Decimal(str(lease_months))
         lease_advance = parse_lease_advance(text)
         adv_refundable = parse_lease_advance_is_refundable(text)
         if any(term in t_lower for term in ("commercial", "shop", "office", "godown", "showroom", "retail")):
             lease_subtype = "COMMERCIAL"
         elif any(term in t_lower for term in ("residential", "house", "dwelling", "flat", "apartment")):
             lease_subtype = "RESIDENTIAL"
-        if lease_months is None or lease_monthly_rent <= 0:
+        if lease_months is None or (lease_monthly_rent <= 0 and lease_total_rent <= 0):
             return ChatResponse(
                 reply=(
-                    "For a lease estimate, provide the lease term and monthly rent, "
-                    "for example: `commercial lease for 8 years at ₹25,000 monthly rent`."
+                    "For a lease estimate, provide the lease term and monthly or total rent, "
+                    "for example: `commercial lease for 8 years at ₹25,000 monthly rent` or `lease for 8 months with total rent ₹2,40,000`."
                 ),
                 intent="NEED_CLARIFICATION",
             )
-        if lease_subtype == "ALL":
+        if lease_subtype == "ALL" and lease_months >= 12:
+            residential = calculate_lease_duty(
+                session=session, monthly_rent=lease_monthly_rent, duration_months=lease_months,
+                property_subtype="RESIDENTIAL", execution_date=exec_d, sheet_count=sheet_count,
+                advance_amount=lease_advance, advance_is_refundable=adv_refundable, total_rent=lease_total_rent or None,
+            )
+            commercial = calculate_lease_duty(
+                session=session, monthly_rent=lease_monthly_rent, duration_months=lease_months,
+                property_subtype="COMMERCIAL", execution_date=exec_d, sheet_count=sheet_count,
+                advance_amount=lease_advance, advance_is_refundable=adv_refundable, total_rent=lease_total_rent or None,
+            )
+            if residential.status == commercial.status == "OK":
+                return ChatResponse(
+                    reply=(
+                        "### Lease Estimate — Property Use Needed\n\n"
+                        f"**Direct Answer:** On rent of {format_inr(lease_monthly_rent)}/month for {lease_months} months, AAR is {format_inr(residential.chargeable_value)}. "
+                        "Because you did not specify residential or commercial use, here are both rate-based estimates; confirm the correct property type.\n\n"
+                        "| Property type | Rent Stamp Duty | Registration Fee | User Charge | Total (no advance) |\n|---|---:|---:|---:|---:|\n"
+                        f"| Residential | {format_inr(residential.rent_stamp_duty)} ({residential.stamp_duty_rate}) | {format_inr(residential.registration_fee)} | {format_inr(residential.user_charge)} | {format_inr(residential.total_payable)} |\n"
+                        f"| Commercial | {format_inr(commercial.rent_stamp_duty)} ({commercial.stamp_duty_rate}) | {format_inr(commercial.registration_fee)} | {format_inr(commercial.user_charge)} | {format_inr(commercial.total_payable)} |\n\n"
+                        "Authority: Art. 31 · G.O.Ms.No. 588, Rev (Regn-I), dt. 04.12.2013."
+                    ),
+                    intent="NEED_CLARIFICATION",
+                )
             return ChatResponse(
-                reply="Please say whether the lease is residential or commercial; the schedule separates those categories.",
+                reply="Please say whether the lease is residential or commercial; a verified rate row was not found for both categories on the requested date.",
                 intent="NEED_CLARIFICATION",
             )
         lease_b = calculate_lease_duty(
             session=session,
             monthly_rent=lease_monthly_rent,
             duration_months=lease_months,
-            property_subtype=lease_subtype,
+            property_subtype="ALL" if lease_months < 12 else lease_subtype,
             advance_amount=lease_advance,
             execution_date=exec_d,
             sheet_count=sheet_count,
             advance_is_refundable=adv_refundable,
+            total_rent=lease_total_rent if lease_total_rent > 0 else None,
         )
         if lease_b.status == "NOT_FOUND":
             return ChatResponse(
@@ -1656,9 +1953,16 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
         ])
 
         _month_art = "an" if str(lease_months) in {"8", "11", "18", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89"} else "a"
+        _lease_heading = "Short-Term Lease (< 1 Year)" if lease_months < 12 and lease_subtype == "ALL" else f"{lease_subtype.title()} Lease"
+        _basis_summary = (
+            f"total rent **{format_inr(lease_b.chargeable_value)}** (< 1 year uniform rate)"
+            if lease_b.calc_basis_used == "TOTAL_RENT"
+            else f"{format_inr(lease_monthly_rent)}/month (**AAR: {format_inr(lease_b.chargeable_value)}**)"
+        )
+        _use_lbl = "" if lease_subtype == "ALL" else f"{lease_subtype.lower()} "
         reply = (
-            f"### Fee & Duty Breakdown: {lease_subtype.title()} Lease (`{lease_b.instrument_code}`)\n\n"
-            f"**Direct Answer:** For {_month_art} {lease_months}-month {lease_subtype.lower()} lease at {format_inr(lease_monthly_rent)}/month (**AAR: {format_inr(lease_b.chargeable_value)}**), "
+            f"### Fee & Duty Breakdown: {_lease_heading} (`{lease_b.instrument_code}`)\n\n"
+            f"**Direct Answer:** For {_month_art} {lease_months}-month {_use_lbl}lease with {_basis_summary}, "
             f"Rent SD ({lease_b.stamp_duty_rate}) is **{format_inr(lease_b.rent_stamp_duty)}**, RF ({lease_b.reg_fee_rate}) is **{format_inr(lease_b.registration_fee)}**, and User Charge is **{format_inr(lease_b.user_charge)}**. {direct_extra}\n\n"
             f"**Execution Date:** `{exec_d}` · **Valuation Basis:** {basis_label} = **{format_inr(lease_b.chargeable_value)}**\n\n"
             "| Fee Head | Rate / Rule | Amount Payable (₹) | Statutory Authority |\n"
@@ -1854,6 +2158,46 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
         part_alias = "PARTITION_OTHER" if part_code == "04_01" else "PARTITION_FAMILY"
         part_title = "Partition among Others" if part_code == "04_01" else "Family Partition"
 
+        if ancestral_agri_intestate and user_provided_amount:
+            special_code = (
+                "04_02_AGRI_INTESTATE_LE_10L"
+                if val <= Decimal("1000000")
+                else "04_02_AGRI_INTESTATE_GT_10L"
+            )
+            special = calculate_deed_duty(
+                session, special_code, "ALL", exec_d,
+                consideration_value=val, market_value=val, sheet_count=sheet_count,
+            )
+            if special.status != "OK":
+                return ChatResponse(
+                    reply=f"**Direct Answer:** The unreviewed notified-rate entry could not be verified for `{exec_d}`; no payable total has been calculated.",
+                    intent="CALCULATION_REFUSED",
+                )
+            reply = (
+                f"**Direct Answer:** For the described intestate ancestral agricultural partition, the indexed fixed Stamp Duty entry is **{format_inr(special.stamp_duty)}** on total property value {format_inr(val)}; "
+                f"with Registration Fee {format_inr(special.registration_fee)} and CARD user charge {format_inr(special.user_charge)}, the estimate is **{format_inr(special.total_payable)}**. The imported G.O. 478 rate is pending source review.\n\n"
+                f"**Authority:** `G.O.Ms.No. 478, Revenue (Regn-I), dt. 05.12.2025` (pending verification against the Gazette). This special entry applies only where the land is ancestral agricultural property devolving by intestate succession; otherwise Article 40 VSS rates may apply."
+            )
+            signed_slip = sign_and_archive_check_slip(session, {
+                "instrument_code": special_code,
+                "deed_alias": "PARTITION_FAMILY_ANCESTRAL_AGRICULTURAL_INTESTATE",
+                "area_type": "ALL",
+                "execution_date": str(exec_d),
+                "calc_basis_used": special.calc_basis_used,
+                "chargeable_value": str(special.chargeable_value),
+                "stamp_duty": str(special.stamp_duty),
+                "stamp_duty_rate": special.stamp_duty_rate,
+                "transfer_duty": str(special.transfer_duty),
+                "transfer_duty_rate": special.transfer_duty_rate,
+                "registration_fee": str(special.registration_fee),
+                "reg_fee_rate": special.reg_fee_rate,
+                "user_charge": str(special.user_charge),
+                "total_payable": str(special.total_payable),
+                "citations": special.citations,
+                "warnings": special.warnings,
+            })
+            return ChatResponse(reply=reply, intent="CALCULATION_OK", card_slip=signed_slip)
+
         shares_list = parse_rupee_shares(text)
         if not user_provided_amount and not shares_list:
             rate_row = (
@@ -1925,13 +2269,29 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
             )
             if part_breakdown.status == "OK":
                 vss_val = part_breakdown.chargeable_value
+                total_prop_val = sum(shares_list)
+                largest_val = max(shares_list)
                 sd_auth = part_breakdown.sd_authority or "Art. 40 · G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014"
                 td_auth = part_breakdown.td_authority or "Exempt (Not Applicable)"
                 rf_auth = part_breakdown.rf_authority or "G.O.Ms.No. 463, Rev (Regn-I), dt. 17.08.2013"
+                is_trick_q = bool(re.search(r"\b(?:charged\s+on|neither|or\s+(?:rs\.?|₹))", t_lower))
+                if is_trick_q:
+                    direct_part_line = (
+                        f"**Direct Answer:** **Neither {format_inr(total_prop_val)} nor {format_inr(largest_val)}** — "
+                        f"under **Article 40**, the largest share (**{format_inr(largest_val)}**) is excluded, so Stamp Duty "
+                        f"(**{part_breakdown.stamp_duty_rate} = {format_inr(part_breakdown.stamp_duty)}**) is charged on the remaining "
+                        f"**Value of Separated Shares (VSS) of {format_inr(vss_val)}** "
+                        f"(Registration Fee {format_inr(part_breakdown.registration_fee)} + CARD User Charges {format_inr(part_breakdown.user_charge)} = "
+                        f"Total Payable **{format_inr(part_breakdown.total_payable)}**)."
+                    )
+                else:
+                    direct_part_line = (
+                        f"**Direct Answer:** Dividing across {len(shares_list)} shares yields a Value of Separated Shares (VSS) of "
+                        f"**{format_inr(vss_val)}** (Total minus largest share), with Stamp Duty (**{part_breakdown.stamp_duty_rate}**) of "
+                        f"**{format_inr(part_breakdown.stamp_duty)}** and total payable of **{format_inr(part_breakdown.total_payable)}**."
+                    )
                 reply = (
-                    f"**Direct Answer:** Dividing across {len(shares_list)} shares yields a Value of Separated Shares (VSS) of "
-                    f"**{format_inr(vss_val)}** (Total minus largest share), with Stamp Duty (**{part_breakdown.stamp_duty_rate}**) of "
-                    f"**{format_inr(part_breakdown.stamp_duty)}** and total payable of **{format_inr(part_breakdown.total_payable)}**.\n\n"
+                    f"{direct_part_line}\n\n"
                     f"### Fee & Duty Breakdown: {part_title} (`{part_code}`)\n\n"
                     f"**Execution Date:** `{exec_d}` · **Shares:** {shares_desc} · **Chargeable VSS:** {format_inr(vss_val)}\n\n"
                     "| Fee Head | Rate / Rule | Amount Payable (₹) | Authority |\n"
@@ -1940,7 +2300,8 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
                     f"| Transfer Duty (TD) | {part_breakdown.transfer_duty_rate or '0.0000%'} | {format_inr(part_breakdown.transfer_duty)} | {td_auth} |\n"
                     f"| Registration Fee (RF) | {part_breakdown.reg_fee_rate} | {format_inr(part_breakdown.registration_fee)} | {rf_auth} |\n"
                     f"| CARD User Charges | Flat | {format_inr(part_breakdown.user_charge)} | {part_breakdown.user_charge_detail} |\n"
-                    f"| **Total Payable** | — | **{format_inr(part_breakdown.total_payable)}** | — |"
+                    f"| **Total Payable** | — | **{format_inr(part_breakdown.total_payable)}** | — |\n\n"
+                    "*(Caveat: For intestate ancestral agricultural-land succession among family members without a will, check fixed concessional Stamp Duty u/G.O.Ms.No. 478, dt. 05.12.2025, subject to Gazette verification.)*"
                 )
                 signed_slip = sign_and_archive_check_slip(session, {
                     "instrument_code": part_code,
@@ -2049,10 +2410,23 @@ def process_chat_message(session: Session, message: str) -> ChatResponse:
                     f"\n| ↳ *Non-Adjustable GPA Duty* | *Balance (not adjustable)* | *{format_inr(breakdown.non_adjustable_stamp_duty)}* | *G.O.Ms.No. 581, Rev (Regn-I), dt. 30.11.2013* |"
                 )
 
+        req_comp = _requested_fee_component(text)
+        if req_comp == "TD":
+            comp_lead = f"**Transfer Duty** is **{breakdown.transfer_duty_rate or '0%'} = {format_inr(breakdown.transfer_duty)}** (`{td_auth}`), and "
+        elif req_comp == "RF":
+            comp_lead = f"**Registration Fee** is **{breakdown.reg_fee_rate} = {format_inr(breakdown.registration_fee)}** (`{rf_auth}`), and "
+        elif req_comp == "SD":
+            comp_lead = f"**Stamp Duty** is **{breakdown.stamp_duty_rate} = {format_inr(breakdown.stamp_duty)}** (`{sd_auth}`), and "
+        elif req_comp == "UC":
+            comp_lead = f"**CARD User Charges** are **{format_inr(breakdown.user_charge)}** (`{breakdown.user_charge_detail}`), and "
+        else:
+            comp_lead = ""
+
         reply = (
             f"### Fee & Duty Breakdown: {deed_title} (`{code}`)\n\n"
-            f"**Direct Answer:** Total payable on {format_inr(breakdown.chargeable_value)} (`{breakdown.calc_basis_used}`) is "
-            f"**{format_inr(breakdown.total_payable)}** (SD {breakdown.stamp_duty_rate}, TD {breakdown.transfer_duty_rate or '0%'}, RF {breakdown.reg_fee_rate}{adj_note}).\n\n"
+            f"**Direct Answer:** On {format_inr(breakdown.chargeable_value)} (`{breakdown.calc_basis_used}`), {comp_lead}"
+            f"**total statutory payable** is **{format_inr(breakdown.total_payable)}** "
+            f"(SD {breakdown.stamp_duty_rate}, TD {breakdown.transfer_duty_rate or '0%'}, RF {breakdown.reg_fee_rate}, User Charges {format_inr(breakdown.user_charge)}{adj_note}).\n\n"
             f"**Execution Date:** `{exec_d}` · **Jurisdiction:** `{area}` · **Chargeable Value:** {format_inr(breakdown.chargeable_value)}\n\n"
             f"| Fee Head | Statutory Rate / Rule | Amount Payable | Legal Authority |\n"
             f"| :--- | :--- | ---: | :--- |\n"

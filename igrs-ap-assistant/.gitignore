@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv*/
 __pycache__/
 .pytest_cache/
@@ -7,4 +9,11 @@ __pycache__/
 *.sqlite
 *.sqlite3
 data/raw/
+data/unreviewed/
+**/data/raw/
+**/data/unreviewed/
+*.ocr.txt
+*.ocr.pdf
+**/*Dairy 2024*.txt
+**/*Dairy 2024*.pdf
 data/chroma_db/

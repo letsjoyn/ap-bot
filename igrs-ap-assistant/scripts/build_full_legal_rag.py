@@ -250,6 +250,54 @@ def extract_stamp_act() -> list[dict]:
     return chunks
 
 
+def extract_dotted_lands_memo_circular() -> list[dict]:
+    """Index full AP Govt. Memo dt. 23.03.2022 (Paras 1-8) on Dotted Lands Section 22-A deletion and ROR proof."""
+    source_path = DATA_DIR / "Dairy 2024.txt"
+    if not source_path.exists():
+        return []
+
+    text = source_path.read_text(encoding="utf-8", errors="ignore")
+    start = text.find("GOVERNMENT OF ANDHRA PRADESH\nREVENUE (LANDS.I) DEPARTMENT\n\nMemo No. REVO1-LANAOLAND(PM)/8/2020-LANDS")
+    if start < 0:
+        start = text.find("Memo No. REVO1-LANAOLAND(PM)/8/2020-LANDS")
+    end = text.find("Circular Memo No.G1/762/2020", start) if start >= 0 else -1
+    if start < 0:
+        return []
+
+    raw_excerpt = text[start:end if end > start else start + 8000].strip()
+    # Normalize OCR O->0 / |->I in official Memo header while preserving statutory body text
+    cleaned_excerpt = re.sub(
+        r"Memo No\.\s*REVO1-LANAOLAND\(PM\)/8/2020-LANDS-\|",
+        "Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I",
+        raw_excerpt,
+    )
+    cleaned_excerpt = strip_pii(cleaned_excerpt)
+    return [{
+        "act_name": "Government of Andhra Pradesh, Revenue (Lands-I) Department — Dotted Lands Act, 2017",
+        "section_or_rule": "Govt. Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I, dt. 23.03.2022",
+        "title": "Dotted Lands Deletion u/s 22-A & Single Document (ROR) Conclusive Proof (Memo dt. 23.03.2022)",
+        "content": cleaned_excerpt,
+        "sro_guidance": (
+            "Per **Govt. Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I, dt. 23.03.2022** (Paras 5–7, Dairy 2024, pp. 163–165): "
+            "**No — multiple documents shall NOT be insisted upon.** Under Section 4(3) read with Section 2(a) of the "
+            "A.P. Dotted Lands (Updation in Re-settlement Register) Act, 2017, **any ONE document** in Section 2(a) — "
+            "including the **Record of Rights (ROR / Webland)** maintained by the Revenue Department tracing 12+ years of "
+            "continuous possession prior to commencement of the Act — **alone constitutes conclusive proof**. Under Section 6 "
+            "of the AP ROR Act, Collectors shall presume ROR entries to be true until contrary is proved, and Section 22-A(1)(a)-(e) "
+            "deletion claims are disposed by Collectors under Rule 7 without CCLA/Govt reference."
+        ),
+        "authority_citation": (
+            "Govt. Memo No. REV01-LANAOLAND(PM)/8/2020-LANDS-I, Revenue (Lands-I) Dept., dt. 23.03.2022 "
+            "(read with A.P. Dotted Lands Act, 2017 Sec. 2(a) & 4(3), Rule 7, and AP ROR Act Sec. 6; Dairy 2024.txt lines 13183–13324)"
+        ),
+        "keywords": (
+            "dotted lands 22-A 22A deletion removal tahsildar collector 3 proofs three proofs multiple documents "
+            "shall not be insisted upon ROR Record of Rights webland 12 years 15 years conclusive proof Section 4(3) "
+            "Section 2(a) Section 6 REV01-LANAOLAND REVO1-LANAOLAND 23.03.2022 23/03/2022 Rule 7"
+        ),
+    }]
+
+
 def extract_freedom_fighter_ccla_circular() -> list[dict]:
     """Index the relevant circular excerpt with its OCR provenance attached."""
     source_path = DATA_DIR / "Dairy 2024.txt"
@@ -605,7 +653,25 @@ def extract_government_orders() -> list[dict]:
             "sro_guidance": "Crucial for Section 41-A audit of deeds executed between 01.07.2005 and 29.07.2010. Corporation rate was 9.5% total.",
             "authority_citation": "G.O.Ms.No. 1126 & 1127, Revenue (Regn-I) Dept, dt. 13.06.2005 w.e.f. 01.07.2005",
             "keywords": "G.O.Ms.No. 1126 G.O.Ms.No. 1127 GO 1126 historical 2005 2009 9.5% 8.5% 7.5% flats"
-        }
+        },
+        {
+            "act_name": "Government of Andhra Pradesh, Revenue (Registration-I) Department",
+            "section_or_rule": "G.O.Ms.No. 395",
+            "title": "Stamp Duty on Partition (Art. 40), Settlement (Art. 49-A), Release (Art. 46) & Gift (Art. 29) — Superseding G.O.Ms.No. 1129 dt. 13.06.2005",
+            "content": (
+                "G.O.Ms.No. 395, Revenue (Regn-I) Department, dt. 26.11.2014 (w.e.f. 26.11.2014), superseding "
+                "G.O.Ms.No. 1129, Rev (Regn-I), dt. 13.06.2005:\n"
+                "1. Article 40 (Partition): 1% on Value of Separated Shares (VSS) among family members; 2% among others.\n"
+                "2. Article 49-A (Settlement): 2% in favour of family members (Art. 49-A(a)); 3% in favour of others (Art. 49-A(b)).\n"
+                "3. Article 29 (Gift): 2% in favour of relatives u/s 56(2) IT Act & Govt/local bodies; 5% in other cases."
+            ),
+            "sro_guidance": (
+                "Current authority w.e.f. 26.11.2014 is G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014 "
+                "(which superseded G.O.Ms.No. 1129, Rev (Regn-I), dt. 13.06.2005 for Partition, Release, and Settlement)."
+            ),
+            "authority_citation": "G.O.Ms.No. 395, Revenue (Regn-I) Dept, dt. 26.11.2014 (superseding G.O.Ms.No. 1129 dt. 13.06.2005)",
+            "keywords": "G.O.Ms.No. 395 GO 395 superseding G.O.Ms.No. 1129 Partition Art. 40 Settlement Art. 49-A Release Art. 46 Gift Art. 29 family members"
+        },
     ]
     return chunks
 
@@ -637,6 +703,10 @@ def main():
     ccla_chunks = extract_freedom_fighter_ccla_circular()
     print(f"Loaded {len(ccla_chunks)} CCLA circular chunks from OCR transcription")
     all_chunks.extend(ccla_chunks)
+
+    dotted_chunks = extract_dotted_lands_memo_circular()
+    print(f"Loaded {len(dotted_chunks)} Dotted Lands circular chunks from Dairy 2024")
+    all_chunks.extend(dotted_chunks)
     
     build_database(all_chunks)
 

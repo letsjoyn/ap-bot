@@ -26,9 +26,16 @@ def main() -> None:
         "--embedding-model",
         help="Optional pre-cached local sentence-transformers model; no download is attempted",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=256,
+        help="Number of legal provisions to embed and checkpoint per batch",
+    )
     args = parser.parse_args()
     manifest = build_stage7_index(
-        args.source_db, args.output_db, args.manifest, embedding_model=args.embedding_model
+        args.source_db, args.output_db, args.manifest,
+        embedding_model=args.embedding_model, batch_size=args.batch_size,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 

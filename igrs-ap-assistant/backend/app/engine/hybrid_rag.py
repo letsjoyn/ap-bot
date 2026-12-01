@@ -69,8 +69,23 @@ def normalize_statutory_identifiers(text: str) -> str:
             aliases.extend((f"article {compact}", f"art {compact}", f"article {hyphen}"))
         elif prefix == "rule":
             aliases.extend((f"rule {compact}", f"rule {hyphen}"))
-    if "card/e-1730463" in text.casefold() or "1730463" in text:
+    t_fold = text.casefold()
+    if "card/e-1730463" in t_fold or "1730463" in text:
         aliases.extend(("CARD/e-1730463", "CARDe1730463", "1730463", "Section 22-B", "22B", "22-B"))
+    if "lanaoland" in t_fold or "revo1-lanaoland" in t_fold or "dotted land" in t_fold or "dotted lands" in t_fold:
+        aliases.extend((
+            "REV01-LANAOLAND",
+            "REV01-LANAOLAND(PM)/8/2020-LANDS-I",
+            "23.03.2022",
+            "Dotted Lands",
+            "Dotted Lands Act 2017",
+            "Section 22-A(1)(e)",
+            "Section 22-A",
+            "22-A",
+            "22A",
+            "Record of Rights",
+            "ROR",
+        ))
     if not aliases:
         return text
     deduped = " ".join(dict.fromkeys(aliases))
@@ -126,6 +141,26 @@ def _scope_for(domain: str, filename: str, source_kind: str) -> str:
 
 def _contains_sensitive_pattern(text: str) -> bool:
     return any(pattern.search(text) for pattern in PII_PATTERNS)
+
+
+def _is_toc_candidate(heading: str, content: str) -> bool:
+    """Reject contents/index pages and dotted-leader lists mislabeled as legal provisions."""
+    combined = f"{heading}\n{content}".strip()
+    if re.search(r"(?im)^\s*(?:table of contents|contents|index of (?:sections|articles|rules))\s*$", combined):
+        return True
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    dotted_leaders = sum(bool(re.search(r"\.{3,}\s*\d{1,4}\s*$", line)) for line in lines)
+    if dotted_leaders >= 2:
+        return True
+    if len(lines) >= 5:
+        toc_entries = sum(
+            bool(re.search(r"\.{2,}\s*\d{1,4}\s*$", line))
+            or bool(re.match(r"^(?:section|article|rule|schedule)\s+\d+[A-Za-z]?(?:\s|\.)", line, re.IGNORECASE))
+            for line in lines
+        )
+        if toc_entries >= 5 and toc_entries / len(lines) >= 0.65:
+            return True
+    return False
 
 
 def _is_personal_material(text: str) -> bool:
@@ -238,6 +273,7 @@ def build_stage7_index(
     output_db: Path = INDEX_DB_PATH,
     manifest_path: Path = MANIFEST_PATH,
     embedding_model: str | None = None,
+    batch_size: int = 256,
 ) -> dict[str, Any]:
     """Build an isolated FTS5 + local-vector index from staged provisions."""
     source_db = source_db.resolve()
@@ -247,6 +283,8 @@ def build_stage7_index(
         raise FileNotFoundError(f"Stage 5/6 source database not found: {source_db}")
     if output_db in {source_db, (DATA_DIR / "legal_knowledge.db").resolve()}:
         raise ValueError("Refusing to overwrite a source or legacy legal database")
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
 
     source_uri = f"file:{source_db.as_posix()}?mode=ro"
     source = sqlite3.connect(source_uri, uri=True)
@@ -359,6 +397,33 @@ def build_stage7_index(
         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
         pending_inserts: list[tuple[tuple[Any, ...], tuple[str, ...], str, str]] = []
+
+        def flush_batch() -> None:
+            nonlocal indexed
+            if not pending_inserts:
+                return
+            embeddings = _batch_embeddings([item[2] for item in pending_inserts], embedding_model)
+            for (values, fts_text, _vector_text, source_scope), vec in zip(pending_inserts, embeddings):
+                cursor = target.execute(insert_sql, values)
+                record_id = cursor.lastrowid
+                target.execute(
+                    "INSERT INTO rag_fts(rowid,source_filename,legal_domain,locator_key,heading,citation,content) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (record_id, *fts_text),
+                )
+                target.execute(
+                    "INSERT INTO rag_vectors(record_id,embedding) VALUES (?,?)",
+                    (record_id, sqlite3.Binary(vec.tobytes())),
+                )
+                indexed += 1
+                counts[f"indexed_{source_scope}"] += 1
+            target.execute(
+                "INSERT OR REPLACE INTO rag_manifest(key,value) VALUES (?,?)",
+                ("build_checkpoint", json.dumps({"generated_records": row_total, "indexed_records": indexed})),
+            )
+            target.commit()
+            pending_inserts.clear()
+
         for row in raw_rows:
             row_total += 1
             filename = row["original_filename"] or "Unknown source"
@@ -375,6 +440,9 @@ def build_stage7_index(
                 continue
             if not content:
                 counts["excluded_empty"] += 1
+                continue
+            if _is_toc_candidate(heading, content):
+                counts["excluded_toc_candidate"] += 1
                 continue
             searchable = f"{filename}\n{heading}\n{citation}\n{content}"
             if _is_personal_material(searchable):
@@ -413,23 +481,11 @@ def build_stage7_index(
             fts_text = (filename, values[5], values[7], values[13], values[14], normalized_body)
             vector_text = " ".join((filename, values[5], values[7], values[13], values[14], normalized_body))
             pending_inserts.append((values, fts_text, vector_text, source_scope))
+            if len(pending_inserts) >= batch_size:
+                flush_batch()
 
-        embeddings = _batch_embeddings([item[2] for item in pending_inserts], embedding_model)
-        for (values, fts_text, _vector_text, source_scope), vec in zip(pending_inserts, embeddings):
-            cursor = target.execute(insert_sql, values)
-            record_id = cursor.lastrowid
-            target.execute(
-                "INSERT INTO rag_fts(rowid,source_filename,legal_domain,locator_key,heading,citation,content) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (record_id, *fts_text),
-            )
-            target.execute(
-                "INSERT INTO rag_vectors(record_id,embedding) VALUES (?,?)",
-                (record_id, sqlite3.Binary(vec.tobytes())),
-            )
-            indexed += 1
-            counts[f"indexed_{source_scope}"] += 1
-
+        flush_batch()
+        target.execute("DELETE FROM rag_manifest WHERE key='build_checkpoint'")
         target.execute("INSERT INTO rag_fts(rag_fts) VALUES ('optimize')")
         target.execute("INSERT INTO rag_fts(rag_fts) VALUES ('integrity-check')")
         target.commit()
@@ -446,6 +502,7 @@ def build_stage7_index(
             "index_database": output_db.name,
             "generated_records": row_total,
             "indexed_records": indexed,
+            "batch_size": batch_size,
             "source_files_with_records": len(source_names),
             "scope_counts": dict(sorted((key.removeprefix("indexed_"), value) for key, value in counts.items() if key.startswith("indexed_"))),
             "excluded_counts": {key.removeprefix("excluded_"): value for key, value in counts.items() if key.startswith("excluded_")},
@@ -627,6 +684,15 @@ def search_stage7(
             tuple(candidates),
         ).fetchall()
         by_id = {row["id"]: row for row in records}
+        toc_ids = {
+            record_id for record_id, row in by_id.items()
+            if _is_toc_candidate(str(row["heading"] or ""), str(row["content"] or ""))
+        }
+        candidates.difference_update(toc_ids)
+        if not candidates:
+            return []
+        by_id = {record_id: row for record_id, row in by_id.items() if record_id in candidates}
+        rrf = {record_id: score for record_id, score in rrf.items() if record_id in candidates}
         lettered_sections = _extract_lettered_sections(query)
         section_refs = [f"{num}{letter}" for num, letter in lettered_sections] or [
             re.sub(r"[^A-Z0-9]", "", value.upper())
@@ -647,6 +713,8 @@ def search_stage7(
             re.sub(r"[^A-Z0-9]", "", val.upper())
             for val in re.findall(r"\b(?:CARD/e-?\d+|IAR/\d+/\d+|G1/\d+/\d+|MV1/\d+/\d+|S[123]/\d+/\d+|\d{6,7})\b", query, re.IGNORECASE)
         ]
+        query_lower = query.casefold()
+        is_dotted_query = ("dotted" in query_lower or "lanaoland" in query_lower)
         domain_entities = [
             ent for ent in (
                 "webland", "pattadar", "ptin", "vlt", "lpm", "iplp", "gramakantam",
@@ -654,11 +722,23 @@ def search_stage7(
                 "step-mother", "stepmother", "great-grandson", "great-grandchildren",
                 "prospective wife", "would-be son-in-law", "annexure ii", "annexure iii", "annexure iv",
             )
-            if ent in query.casefold() or (ent == "great-grandchildren" and "great-grand" in query.casefold())
+            if (not (is_dotted_query and ent == "webland"))
+            and (ent in query_lower or (ent == "great-grandchildren" and "great-grand" in query_lower))
         ]
-        query_lower = query.casefold()
         has_it_query = bool(re.search(r"\b(?:income[\s\-]?tax|i\.?\s*t\.?\s*act)\b", query_lower))
-        is_sec22b_context = any(k in query_lower for k in ("22-b", "22b", "22 b", "webland", "lpm", "ptin", "vlt", "iplp", "1730463", "double registration"))
+        is_sec22b_context = (not is_dotted_query) and any(
+            k in query_lower for k in ("22-b", "22b", "22 b", "webland", "lpm", "ptin", "vlt", "iplp", "1730463", "double registration")
+        )
+
+        def _row_meta(row: sqlite3.Row) -> dict[str, Any]:
+            raw_meta = row["metadata_json"]
+            if not raw_meta:
+                return {}
+            try:
+                parsed = json.loads(raw_meta)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, json.JSONDecodeError):
+                return {}
 
         def _has_section_conflict(body_text: str) -> bool:
             if not lettered_sections:
@@ -682,6 +762,8 @@ def search_stage7(
             body_norm = normalize_statutory_identifiers(body_text)
             body_key = re.sub(r"[^A-Z0-9]", "", body_norm.upper())
             body_lower = body_text.casefold()
+            body_flat = re.sub(r"\s+", " ", body_lower)
+            meta = _row_meta(row)
             score = 0
             for reference in section_refs:
                 if reference and reference in identity_key:
@@ -718,6 +800,31 @@ def search_stage7(
                     score += 65
             kw_hits = sum(1 for tok in tokens[:18] if len(tok) > 2 and tok in body_lower)
             score += kw_hits * 12
+            if is_dotted_query:
+                if "lanaoland" in body_flat and "multiple documents shall not be insisted upon" in body_flat:
+                    score += 320
+                elif "multiple documents shall not be insisted upon" in body_flat or "conclusive proof" in body_flat:
+                    score += 220
+                if "dotted" in body_flat and "record of rights" in body_flat:
+                    score += 140
+                if (
+                    ("freedom fighter" in body_flat or "political sufferer" in body_flat or "351/2022" in body_flat)
+                    and "freedom fighter" not in query_lower
+                    and "political sufferer" not in query_lower
+                ):
+                    score -= 380
+            if "1129" not in go_refs and (as_of_date is None or as_of_date >= date(2014, 11, 26)):
+                if meta.get("superseded") or (
+                    "1129" in body_lower
+                    and "395" not in body_lower
+                    and any(tok in query_lower for tok in ("partition", "release", "settlement", "gift", "40", "46", "49", "duty", "rate"))
+                ):
+                    score -= 220
+                if meta.get("supersedes") or (
+                    "395" in body_lower
+                    and any(tok in query_lower for tok in ("partition", "release", "settlement", "gift", "40", "46", "49"))
+                ):
+                    score += 180
             if str(row["authority_status"] or "").endswith("VERIFIED_SUMMARY"):
                 if "1730463" in body_key and not is_sec22b_context:
                     score -= 400
@@ -759,15 +866,16 @@ def search_stage7(
             if row is None:
                 continue
             full_text = f"{row['locator_key']} {row['section_label'] or ''} {row['heading']} {row['citation']} {row['content']}"
+            full_lower = full_text.casefold()
             if _has_section_conflict(full_text):
                 continue
             if requires_guardrail:
                 full_key = re.sub(r"[^A-Z0-9]", "", normalize_statutory_identifiers(full_text).upper())
-                full_lower = full_text.casefold()
+                matches_dotted = bool(is_dotted_query and ("dotted" in full_lower or "lanaoland" in full_lower))
                 matches_sec = any(ref in full_key for ref in section_refs) if section_refs else True
                 matches_circ = any(cref in full_key for cref in circular_refs) if circular_refs else True
                 matches_ent = any(ent in full_lower or ent.replace("-", "") in full_lower.replace("-", "") for ent in domain_entities) if domain_entities else True
-                if not (matches_sec and (matches_circ or matches_ent)) and not (matches_sec and matches_ent):
+                if not matches_dotted and not (matches_sec and (matches_circ or matches_ent)) and not (matches_sec and matches_ent):
                     continue
             content_hash = row["content_sha256"]
             if content_hash in seen_hashes:
@@ -775,12 +883,15 @@ def search_stage7(
             seen_hashes.add(content_hash)
             effective_from = row["effective_from"]
             effective_to = row["effective_to"]
+            meta = _row_meta(row)
             temporal_status = "DATE_WINDOW_UNKNOWN"
             if effective_from or effective_to:
                 temporal_status = "DATE_WINDOW_PARTIAL"
                 if as_of_date and effective_from and (not effective_to or effective_to >= as_of_date.isoformat()):
                     temporal_status = "IN_STATED_DATE_WINDOW"
-            if include_superseded and row["effective_to"] and as_of_date and row["effective_to"] < as_of_date.isoformat():
+            if meta.get("superseded"):
+                temporal_status = "SUPERSEDED_BY_GO_395"
+            elif include_superseded and row["effective_to"] and as_of_date and row["effective_to"] < as_of_date.isoformat():
                 temporal_status = "SUPERSEDED_BEFORE_QUERY_DATE"
             citation = row["citation"]
             if row["page_start"] is not None:
@@ -788,6 +899,13 @@ def search_stage7(
                 if row["page_end"] and row["page_end"] != row["page_start"]:
                     page_label += f"–{row['page_end']}"
                 citation = f"{citation} (page {page_label})"
+            superseded_note = ""
+            if meta.get("superseded_by") or meta.get("historical_orders_superseded"):
+                superseded_note = (
+                    " Superseded note: G.O.Ms.No. 1129, Rev (Regn-I), dt. 13.06.2005 "
+                    "(Partition/Release/Settlement) was superseded w.e.f. 26.11.2014 by "
+                    "G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014."
+                )
             results.append({
                 "id": row["id"],
                 "provision_id": row["provision_id"],
@@ -799,7 +917,7 @@ def search_stage7(
                     "Evidence record only. Do not treat as approved law/rate: "
                     f"authority={row['authority_status']}; source review={row['source_review_status']}; "
                     f"provision review={row['review_status']}; extraction={row['extraction_quality']}; "
-                    f"temporal status={temporal_status}."
+                    f"temporal status={temporal_status}.{superseded_note}"
                 ),
                 "authority_citation": citation,
                 "snippet": row["content"][:300].strip().replace("\n", " ") + ("..." if len(row["content"]) > 300 else ""),

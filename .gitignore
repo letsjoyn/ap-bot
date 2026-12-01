@@ -1,6 +1,7 @@
 # Secrets and local configuration
 .env
 .env.*
+!.env.example
 
 # Virtual environments and generated caches
 **/.venv*/
@@ -24,3 +25,6 @@
 **/data/raw/
 **/data/unreviewed/
 *.ocr.txt
+*.ocr.pdf
+**/*Dairy 2024*.txt
+**/*Dairy 2024*.pdf

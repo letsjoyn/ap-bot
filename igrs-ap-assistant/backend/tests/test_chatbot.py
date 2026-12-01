@@ -79,7 +79,7 @@ def test_chat_freedom_fighter_noc_question_uses_ocr_caveat(session):
     res = process_chat_message(session, msg)
     assert res.intent == "LEGAL_QUERY"
     assert res.legal_docs
-    assert "not required" in res.reply.lower()
+    assert "no noc is required" in res.reply.lower()
     assert "Collector" in res.reply
     assert "OCR transcription" in res.reply
     assert "confirm the original" in res.reply.lower()

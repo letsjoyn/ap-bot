@@ -8,6 +8,7 @@ Provides instantaneous, deterministic statutory citations from:
 - Relevant Government Orders (e.g. G.O.Ms.No. 192, 394, 393, 719, 1126)
 """
 import importlib
+import json
 import re
 import sqlite3
 from typing import Optional
@@ -323,8 +324,14 @@ def _search_legacy_legal_knowledge(query: str, limit: int = 5) -> list[LegalSear
         and any(term in lower_query for term in ("penalty", "limitation", "fraud", "appeal", "years", "times", "notice"))
         and not any(term in lower_query for term in ("compare", "vs now", "vs today", "historical"))
     )
+    dotted_lands_query = (
+        ("dotted" in lower_query or "lanaoland" in lower_query)
+        and any(term in lower_query for term in ("ror", "record of rights", "webland", "proof", "multiple", "document", "possession", "deletion", "removal", "22a", "22-a", "tahsildar", "collector"))
+    )
     topic_title = None
-    if settlement_debt_query:
+    if dotted_lands_query:
+        topic_title = "%Dotted Lands Deletion u/s 22-A%"
+    elif settlement_debt_query:
         topic_title = "%Settlement burdened with debt%"
     elif farmer_loan_query:
         topic_title = "%Small farmer agricultural crop-loan%"
@@ -460,6 +467,83 @@ def search_legal_knowledge(
     of reviewed-for-retrieval legacy notes remains available but is always
     marked unverified and is never used by the rate calculator.
     """
+    if domain.casefold() == "chit_funds" and INDEX_DB_PATH.exists():
+        # Chit-fund prompts often combine partner thresholds and foreman
+        # security; search the governing sections separately so broad semantic
+        # matches cannot crowd out Sections 13 and 20.
+        lower_query = query.casefold()
+        focused_queries = []
+        if any(term in lower_query for term in ("partner", "partnership", "maximum", "max total", "aggregate chit")):
+            focused_queries.append("Section 13 aggregate amount one lakh six lakhs three partners four or more partners")
+            focused_queries.append("Section 13 Section 14 two partners three partners four and above aggregate chit amount")
+            focused_queries.append("Central Chit Funds Amendment Act 2019 Section 13 limits Section 20 foreman commission")
+        if any(term in lower_query for term in ("foreman", "security", "bank guarantee", "fdr", "fixed deposit")):
+            focused_queries.append("Section 20 foreman 50 percent bank guarantee fixed deposit security")
+        if not focused_queries:
+            focused_queries.append(query)
+        focused_groups = [
+            search_stage7(
+                focused_query,
+                limit=max(limit, 10),
+                domain=domain,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            for focused_query in focused_queries
+        ]
+        staged_rows = []
+        seen_ids = set()
+        for group in focused_groups:
+            if group:
+                row_id = group[0].get("id") or group[0].get("source_locator")
+                if row_id not in seen_ids:
+                    staged_rows.append(group[0])
+                    seen_ids.add(row_id)
+        for group in focused_groups:
+            for row in group:
+                row_id = row.get("id") or row.get("source_locator")
+                if row_id not in seen_ids:
+                    staged_rows.append(row)
+                    seen_ids.add(row_id)
+        staged_results = [LegalSearchResult(**row) for row in staged_rows]
+        # The local BSR corpus contains a 2008-era compilation. Keep the later
+        # central amendment as a separate, explicitly review-pending source so
+        # retrieval can distinguish historical text from amended law.
+        update_path = DATA_DIR / "legal_updates" / "chit_funds_amendment_2019.json"
+        amendment_update = None
+        if update_path.exists():
+            try:
+                update = json.loads(update_path.read_text(encoding="utf-8"))
+                amendment_update = LegalSearchResult(
+                    id=-201941,
+                    act_name=update["act_name"],
+                    section_or_rule="Section 13 and Section 21",
+                    title=update["title"],
+                    content=update["content"],
+                    sro_guidance=update["sro_guidance"],
+                    authority_citation=update["authority_citation"],
+                    snippet=update["content"],
+                    source_filename=update["source_filename"],
+                    source_locator=update["source_locator"],
+                    legal_domain="CHIT_FUND_LAW",
+                    source_scope="chit_funds",
+                    source_kind="STATUTE_AMENDMENT",
+                    authority_status="PRIMARY_CANDIDATE",
+                    source_authority="PRIMARY",
+                    source_authenticity="INDIA_CODE_ACT_TEXT",
+                    review_status=update.get("review_status", "PENDING_REVIEW"),
+                    source_review_status=update.get("review_status", "PENDING_REVIEW"),
+                    extraction_quality="CURATED_STATUTORY_SUMMARY",
+                    is_secondary_commentary=False,
+                    retrieval_methods=["curated_amendment_overlay"],
+                )
+            except (OSError, KeyError, json.JSONDecodeError, ValueError):
+                amendment_update = None
+        # This corpus is isolated from the legacy Stamp Act index; numeric
+        # references must never trigger an unrelated fallback result.
+        combined = ([amendment_update] if amendment_update else []) + staged_results
+        return combined[:limit]
+
     staged_rows = search_stage7(
         query,
         limit=max(limit, 10),
@@ -529,7 +613,7 @@ def search_legal_knowledge(
         tok for tok in ("webland", "ptin", "vlt", "iplp", "1730463")
         if tok in query.casefold()
     ]
-    if core_circ_entities:
+    if core_circ_entities and not any(k in query.casefold() for k in ("dotted", "lanaoland")):
         surviving_all = [*staged_results, *legacy_results]
         if not any(
             any(tok in f"{item.section_or_rule} {item.title} {item.authority_citation} {item.content}".casefold() for tok in core_circ_entities)
@@ -577,6 +661,7 @@ def search_legal_knowledge(
     # Preserve highly targeted secondary-source notes when their topic is
     # explicitly asked, but do not let a bare section number pin an unrelated Act.
     pinned_titles = (
+        "Dotted Lands Deletion u/s 22-A & Single Document (ROR) Conclusive Proof (Memo dt. 23.03.2022)",
         "Settlement burdened with debt discharge treated as Settlement-cum-Conveyance",
         "Small farmer agricultural crop-loan stamp duty and registration fee exemption (Rs. 3,00,000 limit)",
         "Co-owner share relinquishment for consideration: Conveyance or Release",
@@ -588,14 +673,24 @@ def search_legal_knowledge(
         "Section 41-A Deficit Recovery Limitation (5 Years / 10 Years Fraud) & 3x Penalty incl. TD",
     )
     q_lower = query.casefold()
-    is_sec22b_query = any(t in q_lower for t in ("22-b", "22b", "22 b", "webland", "ptin", "vlt", "lpm", "iplp", "1730463"))
+    is_dotted_q = "dotted" in q_lower or "lanaoland" in q_lower
+    is_sec22b_query = (not is_dotted_q) and any(t in q_lower for t in ("22-b", "22b", "22 b", "webland", "ptin", "vlt", "lpm", "iplp", "1730463"))
     if not is_sec22b_query:
         staged_results = [
             item for item in staged_results
             if "1730463" not in f"{item.section_or_rule} {item.title} {item.authority_citation}"
         ]
+    if is_dotted_q:
+        legacy_results = [
+            item for item in legacy_results
+            if not re.search(r"\.{4,}", item.content[:300])
+        ]
 
     def _topic_pin_allowed(title: str) -> bool:
+        if title == "Dotted Lands Deletion u/s 22-A & Single Document (ROR) Conclusive Proof (Memo dt. 23.03.2022)":
+            return is_dotted_q and any(
+                k in q_lower for k in ("ror", "record of rights", "webland", "proof", "multiple", "document", "possession", "deletion", "removal", "22a", "22-a", "tahsildar", "collector")
+            )
         if title == "Claims for Refund of Challans (10%/20% SD Deduction vs 100% RF & User Charge Refund u/r 185)":
             return "challan" in q_lower or "gso1/4660" in q_lower or (
                 "refund" in q_lower and any(k in q_lower for k in ("stamp", "duty", "registration fee", "user charge", "rf", "unused", "excess"))
@@ -626,7 +721,7 @@ def search_legal_knowledge(
                 or ("release" in q_lower and "brother" in q_lower and "sister" in q_lower)
             )
         if title == "Freedom Fighter Assigned Land: Ten-Year NOC and Section 22-A Deletion Guidance":
-            if any(num == "22" and let == "B" for num, let in req_lettered) or any(t in q_lower for t in ("webland", "ptin", "vlt", "1730463")):
+            if is_dotted_q or any(num == "22" and let == "B" for num, let in req_lettered) or any(t in q_lower for t in ("webland", "ptin", "vlt", "1730463")):
                 return False
             return any(k in q_lower for k in ("freedom fighter", "political sufferer", "noc", "assigned land"))
         return False
