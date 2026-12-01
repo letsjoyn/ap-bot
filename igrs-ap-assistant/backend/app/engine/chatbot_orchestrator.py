@@ -884,6 +884,27 @@ def is_greeting(t: str) -> bool:
     return False
 
 
+def _is_standalone_user_charge_query(text: str, t_lower: Optional[str] = None) -> bool:
+    """Return True only for standalone user/scanning/extra-sheet queries without deed duty heads."""
+    t = t_lower if t_lower is not None else text.lower()
+    has_uc_term = any(
+        k in t
+        for k in (
+            "user charge", "user charges", "scanning charge", "scanning charges",
+            "extra sheet", "extra sheets", "extra page", "extra pages",
+        )
+    )
+    if not has_uc_term:
+        return False
+    if parse_rupee_amount(text) > Decimal("0") or parse_monthly_rent(text) > Decimal("0") or parse_total_rent(text) > Decimal("0"):
+        return False
+    if re.search(r"\b(?:stamp\s+duty|transfer\s+duty|registration\s+fee|reg\.?\s*fee|sd|td|rf|duty)\b", t):
+        return False
+    if any(excl in t for excl in ("challan", "refund", "marriage", "41-a", "41a", "aadhaar", "aadhar", "delay", "time barred")):
+        return False
+    return True
+
+
 def _explicit_deed_or_topic_mentioned(t_lower: str) -> bool:
     """Return True when the user explicitly names a deed type, new transaction, or distinct tool topic."""
     deed_cues = (
@@ -1221,13 +1242,7 @@ def _process_chat_message_impl(
     # ==============================================================
     # 0.5. INTENT: Standalone CARD User Charges Lookup (G.O.Ms.No. 192)
     # ==============================================================
-    _is_user_charge_query = (
-        any(k in t_lower for k in ("user charge", "user charges", "scanning charge", "scanning charges", "extra sheet", "extra sheets", "extra page", "extra pages"))
-        and parse_rupee_amount(text) == Decimal("0")
-        and parse_monthly_rent(text) == Decimal("0")
-        and parse_total_rent(text) == Decimal("0")
-        and not any(excl in t_lower for excl in ("challan", "refund", "marriage", "41-a", "41a", "aadhaar", "aadhar", "delay", "time barred"))
-    )
+    _is_user_charge_query = _is_standalone_user_charge_query(text, t_lower)
     if _is_user_charge_query:
         sheet_n = parse_sheet_count(text)
         explicit_book1 = any(k in t_lower for k in ("sale deed", "gift deed", "settlement", "partition", "release deed", "exchange deed", "agpa", "dagpa", "book-1", "book 1", "book i"))

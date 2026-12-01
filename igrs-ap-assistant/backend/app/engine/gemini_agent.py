@@ -29,6 +29,7 @@ from backend.app.engine.chatbot_orchestrator import (
     _apply_followup_slot_carryover,
     _clean_sro_note,
     _has_explicit_area_token,
+    _is_standalone_user_charge_query,
     _requested_fee_component,
     _sanitize_user_reply,
     _small_agri_bit_inputs,
@@ -45,6 +46,7 @@ from backend.app.engine.chatbot_orchestrator import (
     process_chat_message,
 )
 from backend.app.engine.duty_calculator import (
+    _get_user_charge,
     calculate_deed_duty,
     calculate_lease_duty,
     compare_historical_vs_current,
@@ -249,14 +251,7 @@ _FAMILY_REL_RE = re.compile(
 def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
     text = message.lower()
     # Return empty list for procedural / legal / valuation queries that don't map to a deed code
-    _is_standalone_uc = (
-        any(k in text for k in ("user charge", "user charges", "scanning charge", "scanning charges", "extra sheet", "extra sheets", "extra page", "extra pages"))
-        and parse_rupee_amount(message) == Decimal("0")
-        and parse_monthly_rent(message) == Decimal("0")
-        and parse_total_rent(message) == Decimal("0")
-        and not any(excl in text for excl in ("challan", "refund", "marriage"))
-    )
-    _is_procedural = _is_standalone_uc or any(k in text for k in [
+    _is_procedural = _is_standalone_user_charge_query(message, text) or any(k in text for k in [
         "delay fine", "section 25", "sec 25", "time barred", "months back", "months ago",
         "10x fine", "condone", "rule 38", "s.o. 240", "standing order 240",
         "aadhaar", "aadhar", "g1/8686", "iar/8575",
@@ -349,7 +344,7 @@ def _wants_rates_only(message: str) -> bool:
         "boundaries", "surrounded",
     ]):
         return False
-    asks_for_rates = bool(re.search(r"\b(?:rates?|percentages?|percent|sd|td|rf)\b", text))
+    asks_for_rates = bool(re.search(r"\b(?:rates?|percentages?|percent|sd|td|rf|stamp\s+duty|transfer\s+duty|registration\s+fee|reg\.?\s*fee)\b", text))
     asks_for_amounts = any(term in text for term in (
         "calculate", "compute", "total", "total payable", "total amount", "in rupees",
         "how much will i pay", "how much do i pay", "amount payable",
@@ -400,14 +395,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         updates["instrument_codes"] = []
         return plan.model_copy(update=updates)
 
-    _is_standalone_uc_query = (
-        any(k in text for k in ("user charge", "user charges", "scanning charge", "scanning charges", "extra sheet", "extra sheets", "extra page", "extra pages"))
-        and parse_rupee_amount(message) == Decimal("0")
-        and parse_monthly_rent(message) == Decimal("0")
-        and parse_total_rent(message) == Decimal("0")
-        and not any(excl in text for excl in ("challan", "refund", "marriage", "41-a", "41a", "aadhaar", "aadhar", "delay", "time barred"))
-    )
-    if _is_standalone_uc_query:
+    if _is_standalone_user_charge_query(message, text):
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
         return plan.model_copy(update=updates)
 
@@ -1291,7 +1279,12 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
             property_subtype=plan.property_subtype or "ALL",
             duration_months=plan.lease_months,
         ))
-    return rows, _format_rate_rows(rows, dates)
+    rate_block = _format_rate_rows(rows, dates)
+    if rows and codes:
+        uc_amt, uc_detail = _get_user_charge(session, codes[0], dates[-1], Decimal("0"))
+        if uc_amt > Decimal("0"):
+            rate_block += f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})"
+    return rows, rate_block
 
 
 def _local_fallback(

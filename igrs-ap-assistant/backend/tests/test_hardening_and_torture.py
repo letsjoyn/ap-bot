@@ -561,3 +561,41 @@ def test_urban_relative_gift_03_06_and_gp_03_05_carryover_flow(session, monkeypa
     assert g2.card_slip["instrument_code"] == "03_05"
     assert Decimal(str(g2.card_slip["transfer_duty"])) == Decimal("12500")
 
+
+def test_standalone_user_charges_vs_full_deed_rate_lookup_breakdown(session, monkeypatch):
+    # Standalone user charges still use USER_CHARGES fast-path
+    uc1 = process_chat_message(session, "user charges for 15 pages")
+    assert uc1.intent == "USER_CHARGES"
+    assert "₹550.00" in uc1.reply
+
+    uc2 = process_chat_message(session, "CARD scanning charges")
+    assert uc2.intent == "USER_CHARGES"
+    assert "₹500.00" in uc2.reply
+
+    # Combined duty + RF + user charges skips standalone fast-path and shows full 01_01 rate breakdown
+    q_combo = "sale deed ki duty + RF + user charges separate ga cheppu"
+    res = process_chat_message(session, q_combo)
+    assert res.intent == "RATE_LOOKUP"
+    assert "01_01" in res.reply
+    assert "5.0000%" in res.reply
+    assert "1.5000%" in res.reply
+    assert "1.0000%" in res.reply
+    assert "₹500.00" in res.reply and "up to 10 sheets" in res.reply
+
+    # Verify Gemini RATE_LOOKUP also shows SD (5%), TD (1.5%), RF (1%), and CARD User Charges (₹500)
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="LOCAL_TOOL"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("rate lookup should return deterministic rate block"))
+
+    g_res = run_gemini_chat(session, q_combo)
+    assert g_res.intent == "RATE_LOOKUP"
+    assert "01_01" in g_res.reply
+    assert "5.0000%" in g_res.reply
+    assert "1.5000%" in g_res.reply
+    assert "1.0000%" in g_res.reply
+    assert "₹500.00" in g_res.reply and "up to 10 sheets" in g_res.reply
+
+
