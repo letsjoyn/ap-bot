@@ -599,3 +599,63 @@ def test_standalone_user_charges_vs_full_deed_rate_lookup_breakdown(session, mon
     assert "₹500.00" in g_res.reply and "up to 10 sheets" in g_res.reply
 
 
+def test_relative_gift_rate_lookup_filters_out_nonrelative_5pct_and_includes_rule_prose(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    q = "When i am giving my land to wife what rule and percentages will be applicable"
+
+    def _assert_relative_reply(res):
+        assert res.intent == "RATE_LOOKUP"
+        assert "03_05" in res.reply and "03_06" in res.reply
+        assert "03_01" not in res.reply and "03_07" not in res.reply
+        assert "5.0000%" not in res.reply
+        assert "56(2)" in res.reply
+        assert "Art. 29" in res.reply
+        assert "2% SD" in res.reply
+        assert "0.5000%" in res.reply and "1.5000%" in res.reply
+        assert "₹500.00" in res.reply
+        # Rule explanation appears above the markdown table
+        assert res.reply.index("56(2)") < res.reply.index("|")
+
+    # 1. Orchestrator deterministic path
+    orch_res = process_chat_message(session, q)
+    _assert_relative_reply(orch_res)
+    orch_table = orch_res.reply[orch_res.reply.index("|"):]
+    assert "Gram Panchayat" in orch_table and "Municipal Corp / Urban" in orch_table
+
+    # 2. Area-specific relative gift filters strictly to single jurisdiction code (GP vs Urban)
+    gp_res = process_chat_message(session, "gift to daughter in gram panchayat what rule and percentages apply")
+    assert gp_res.intent == "RATE_LOOKUP"
+    assert "03_05" in gp_res.reply and "03_01" not in gp_res.reply and "03_07" not in gp_res.reply and "03_06" not in gp_res.reply
+    assert "Gram Panchayat" in gp_res.reply
+    assert "56(2)" in gp_res.reply and gp_res.reply.index("56(2)") < gp_res.reply.index("|")
+
+    # 3. Gemini path even when planner pre-populates all 4 gift codes or guesses MUNICIPAL_CORP
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("rate lookup with rule+percentages should stay deterministic"))
+
+    for mock_plan in (
+        ChatPlan(intent="RATE_LOOKUP", instrument_codes=["03_01", "03_05", "03_06", "03_07"], jurisdiction="MUNICIPAL_CORP"),
+        ChatPlan(intent="GENERAL"),
+    ):
+        monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args, p=mock_plan: p)
+        g_res = run_gemini_chat(session, q)
+        _assert_relative_reply(g_res)
+        assert "03_05 — Art. 29 (Gram Panchayat)" in g_res.reply
+        assert "03_06 — Art. 29 (Municipal Corp / Urban)" in g_res.reply
+
+    # 4. Area-specific Gemini path restricts strictly to GP (03_05) or Urban (03_06)
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="RATE_LOOKUP", instrument_codes=["03_01", "03_05", "03_06", "03_07"]))
+    g_gp = run_gemini_chat(session, "gift to son in gram panchayat percentages")
+    assert g_gp.intent == "RATE_LOOKUP"
+    assert "03_05 — Art. 29 (Gram Panchayat)" in g_gp.reply
+    assert "03_06" not in g_gp.reply and "03_01" not in g_gp.reply and "03_07" not in g_gp.reply
+
+    g_urb = run_gemini_chat(session, "gift to husband in guntur percentages")
+    assert g_urb.intent == "RATE_LOOKUP"
+    assert "03_06 — Art. 29 (Municipal Corp / Urban)" in g_urb.reply
+    assert "03_05" not in g_urb.reply and "03_01" not in g_urb.reply and "03_07" not in g_urb.reply
+
+
+

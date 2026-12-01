@@ -26,9 +26,16 @@ from backend.app.core.config import (
 from backend.app.db.models import DutyRate
 from backend.app.engine.chatbot_orchestrator import (
     ChatResponse,
+    _NON_RELATIVE_GIFT_RE,
+    _SEC56_RELATIVE_RE,
+    _active_duty_rate_dicts,
     _apply_followup_slot_carryover,
+    _asks_rule_and_percentages,
+    _build_rate_rule_intro,
     _clean_sro_note,
+    _filter_relative_gift_codes,
     _has_explicit_area_token,
+    _human_area_label,
     _is_standalone_user_charge_query,
     _requested_fee_component,
     _sanitize_user_reply,
@@ -314,7 +321,7 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
         if parse_rupee_amount(message) > Decimal("0") and _FAMILY_REL_RE.search(text) and "56(2)" not in text:
             candidates = ["03_05"] if is_panchayat else ["03_06"]
         else:
-            candidates = ["03_01", "03_05", "03_06", "03_07"]
+            candidates = _filter_relative_gift_codes(["03_01", "03_05", "03_06", "03_07"], message, supported)
     elif "sale agreement" in text or "agreement of sale" in text:
         if "without possession" in text:
             candidates = ["01_03"]
@@ -629,9 +636,20 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         updates["instrument_codes"] = inferred_codes or cleaned
     elif inferred_codes:
         updates["instrument_codes"] = inferred_codes
+    else:
+        filtered_plan_codes = _filter_relative_gift_codes(list(plan.instrument_codes), message, supported)
+        if filtered_plan_codes != list(plan.instrument_codes):
+            updates["instrument_codes"] = filtered_plan_codes
 
     if _has_explicit_area_token(text):
         updates["jurisdiction"] = detect_area_type(message)
+    elif (
+        plan.jurisdiction
+        and _SEC56_RELATIVE_RE.search(message)
+        and not _NON_RELATIVE_GIFT_RE.search(message)
+        and set(updates.get("instrument_codes") or plan.instrument_codes).issubset({"03_05", "03_06"})
+    ):
+        updates["jurisdiction"] = None
 
     if "commercial" in text or "shop" in text or "office" in text:
         updates["property_subtype"] = "COMMERCIAL"
@@ -846,70 +864,14 @@ def _rate_rows(
     property_subtype: str = "ALL",
     duration_months: Optional[int] = None,
 ) -> list[dict[str, str]]:
-    allowed_statuses = ["VERIFIED"]
-    if APP_ENV != "production":
-        allowed_statuses.append("PENDING_REVIEW")
-
-    query = session.query(DutyRate).filter(
-        DutyRate.instrument_code.in_(codes),
-        DutyRate.effective_from <= when,
-        (DutyRate.effective_to.is_(None) | (DutyRate.effective_to >= when)),
-        DutyRate.verification_status.in_(allowed_statuses),
+    return _active_duty_rate_dicts(
+        session,
+        codes,
+        when,
+        area=area,
+        property_subtype=property_subtype,
+        duration_months=duration_months,
     )
-    if area:
-        query = query.filter(DutyRate.area_type.in_([area, "ALL"]))
-    if property_subtype and property_subtype != "ALL":
-        query = query.filter(DutyRate.property_subtype.in_([property_subtype, "ALL"]))
-    if duration_months is not None:
-        query = query.filter(
-            (DutyRate.duration_min_months.is_(None) | (DutyRate.duration_min_months <= duration_months)),
-            (DutyRate.duration_max_months.is_(None) | (DutyRate.duration_max_months >= duration_months)),
-        )
-
-    rows = query.order_by(DutyRate.instrument_code, DutyRate.area_type, DutyRate.property_subtype).all()
-    seen: set[tuple[str, str, str, str, str, str]] = set()
-    evidence: list[dict[str, str]] = []
-    for row in rows:
-        instrument_code = str(row.instrument_code)
-        area_type = str(row.area_type)
-        article_ref = str(row.article_ref)
-        effective_from = cast(date, row.effective_from)
-        effective_to = cast(Optional[date], row.effective_to)
-        property_subtype = str(row.property_subtype or "ALL")
-        duration_min = str(row.duration_min_months) if row.duration_min_months is not None else ""
-        duration_max = str(row.duration_max_months) if row.duration_max_months is not None else ""
-        key = (instrument_code, area_type, article_ref, property_subtype, duration_min, duration_max)
-        if key in seen:
-            continue
-        seen.add(key)
-        evidence.append({
-            "lookup_date": when.isoformat(),
-            "instrument_code": instrument_code,
-            "article": article_ref,
-            "area_type": area_type,
-            "property_subtype": property_subtype,
-            "duration_min_months": duration_min,
-            "duration_max_months": duration_max,
-            "effective_from": effective_from.isoformat(),
-            "effective_to": effective_to.isoformat() if effective_to is not None else "current",
-            "stamp_duty_type": str(row.stamp_duty_type),
-            "stamp_duty_value": str(row.stamp_duty_value),
-            "stamp_duty_min": str(row.stamp_duty_min) if row.stamp_duty_min is not None else "",
-            "stamp_duty_max": str(row.stamp_duty_max) if row.stamp_duty_max is not None else "",
-            "transfer_duty_pct": str(row.transfer_duty_pct or 0),
-            "reg_fee_type": str(row.reg_fee_type),
-            "reg_fee_value": str(row.reg_fee_value),
-            "reg_fee_min": str(row.reg_fee_min) if row.reg_fee_min is not None else "",
-            "reg_fee_max": str(row.reg_fee_max) if row.reg_fee_max is not None else "",
-            "calc_basis": str(row.calc_basis),
-            "is_adjustable": "true" if row.is_adjustable else "false",
-            "verification_status": str(row.verification_status),
-            "authority_citation": str(row.authority_citation),
-            "sd_authority": str(getattr(row, "sd_authority", None) or row.authority_citation),
-            "td_authority": str(getattr(row, "td_authority", None) or "AP Transfer Duty"),
-            "rf_authority": str(getattr(row, "rf_authority", None) or row.authority_citation),
-        })
-    return evidence
 
 
 def _fallback_codes(plan: ChatPlan, message: str, supported: list[str]) -> list[str]:
@@ -924,7 +886,7 @@ def _fallback_codes(plan: ChatPlan, message: str, supported: list[str]) -> list[
         codes = [code for code in ("03_01", "03_05", "03_06", "03_07") if code in supported]
     if not codes and plan.intent == "RATE_LOOKUP" and any(term in text for term in ("all deeds", "deed rates", "rate schedule", "percentages of deeds")):
         codes = supported[:30]
-    return codes
+    return _filter_relative_gift_codes(codes, message, supported)
 
 
 def _format_rate_rows(rows: list[dict[str, str]], dates: list[date]) -> str:
@@ -945,7 +907,10 @@ def _format_rate_rows(rows: list[dict[str, str]], dates: list[date]) -> str:
             cap_notes.append(f"max {format_inr(row['reg_fee_max'], 0)}")
         if cap_notes:
             rf += f" ({', '.join(cap_notes)})"
-        subtype = "" if row["property_subtype"] == "ALL" else f" ({row['property_subtype']})"
+        qualifiers: list[str] = [_human_area_label(row.get("area_type"))]
+        if row["property_subtype"] != "ALL":
+            qualifiers.append(row["property_subtype"])
+        qual_str = f" ({', '.join(qualifiers)})"
         duration = ""
         if row["duration_min_months"] or row["duration_max_months"]:
             duration = f" [{row['duration_min_months'] or '0'}–{row['duration_max_months'] or 'open'} months]"
@@ -953,7 +918,7 @@ def _format_rate_rows(rows: list[dict[str, str]], dates: list[date]) -> str:
         if row.get("sd_authority") and row.get("rf_authority"):
             auth_parts = f"SD: {row['sd_authority']} | RF: {row['rf_authority']}"
         pieces.append(
-            f"| {row['lookup_date']} ({row['effective_from']}–{row['effective_to']}) | {row['instrument_code']} — {row['article']}{subtype}{duration} | "
+            f"| {row['lookup_date']} ({row['effective_from']}–{row['effective_to']}) | {row['instrument_code']} — {row['article']}{qual_str}{duration} | "
             f"{sd} | {row['transfer_duty_pct']}% | {rf} | {row['calc_basis']} | "
             f"{row['verification_status']}: {auth_parts} |"
         )
@@ -1261,6 +1226,17 @@ def _synthesize(client: Any, model_name: str, message: str, plan: ChatPlan, evid
 
 def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, supported: list[str]) -> tuple[list[dict[str, str]], str]:
     codes = _fallback_codes(plan, message, supported)
+    effective_jurisdiction = (
+        None
+        if (
+            not _has_explicit_area_token(message.lower())
+            and _SEC56_RELATIVE_RE.search(message)
+            and not _NON_RELATIVE_GIFT_RE.search(message)
+            and set(codes).issubset({"03_05", "03_06"})
+            and len(codes) >= 2
+        )
+        else plan.jurisdiction
+    )
     dates: list[date] = []
     for value in [*plan.rate_dates, plan.execution_date, plan.comparison_date]:
         parsed = _as_date(value)
@@ -1275,7 +1251,7 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
             session,
             codes,
             when,
-            _canonical_area(plan.jurisdiction),
+            _canonical_area(effective_jurisdiction),
             property_subtype=plan.property_subtype or "ALL",
             duration_months=plan.lease_months,
         ))
@@ -1284,6 +1260,10 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
         uc_amt, uc_detail = _get_user_charge(session, codes[0], dates[-1], Decimal("0"))
         if uc_amt > Decimal("0"):
             rate_block += f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})"
+        if _asks_rule_and_percentages(message):
+            intro = _build_rate_rule_intro(rows, uc_amt, message)
+            if intro:
+                rate_block = f"{intro}\n\n{rate_block}"
     return rows, rate_block
 
 

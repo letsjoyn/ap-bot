@@ -13,7 +13,7 @@ Rules:
 import re
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional, cast
 from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -741,6 +741,212 @@ _FAMILY_REL_RE = re.compile(
     r"ancestral|co-?parcener|co-?parceners)\b",
     re.IGNORECASE,
 )
+
+_SEC56_RELATIVE_RE = re.compile(
+    r"(?<!step[-\s])\b(?:wife|husband|son|daughter|mother|father|brother|sister|spouse|brothers|sisters)\b(?!-in-law)",
+    re.IGNORECASE,
+)
+_NON_RELATIVE_GIFT_RE = re.compile(
+    r"\b(?:non[-\s]?relatives?|friends?|strangers?|unrelated|others?)\b",
+    re.IGNORECASE,
+)
+_GIFT_ALL_CODES = ("03_01", "03_05", "03_06", "03_07")
+
+_AREA_DISPLAY_LABELS = {
+    "GRAM_PANCHAYAT": "Gram Panchayat",
+    "MUNICIPAL_CORP": "Municipal Corp / Urban",
+    "OTHER_MUNICIPALITY": "Municipality / Urban",
+    "SPECIAL_SELECTION_MUNICIPALITY": "Selection / Special Grade Municipality",
+    "CANTONMENT": "Cantonment Board",
+    "ALL": "All Areas",
+}
+
+
+def _human_area_label(area_type: Optional[str]) -> str:
+    """Return human-readable jurisdiction label for statutory rate rows."""
+    key = str(area_type or "ALL").strip().upper()
+    return _AREA_DISPLAY_LABELS.get(key, key.replace("_", " ").title())
+
+
+def _gift_area_codes(message: str, supported: Optional[list[str]] = None) -> list[str]:
+    """Return relative-gift codes matching an explicit area, or both 03_05 and 03_06."""
+    t_lower = message.lower()
+    if _has_explicit_area_token(t_lower):
+        area = detect_area_type(message)
+        rel_codes = ["03_05"] if area == "GRAM_PANCHAYAT" else ["03_06"]
+    elif (
+        any(k in t_lower for k in ("village panchayat", "gram panchayat", "panchayat", "rural"))
+        or bool(re.search(r"\bgp\b", t_lower))
+    ):
+        rel_codes = ["03_05"]
+    else:
+        rel_codes = ["03_05", "03_06"]
+    if supported is not None:
+        rel_codes = [c for c in rel_codes if c in supported]
+    return rel_codes
+
+
+def _filter_relative_gift_codes(
+    codes: list[str],
+    message: str,
+    supported: Optional[list[str]] = None,
+) -> list[str]:
+    """Restrict SQL gift-code lookups to 03_05/03_06 when an explicit Sec. 56(2) relative is named."""
+    if not any(c in _GIFT_ALL_CODES for c in codes):
+        return codes
+    if not _SEC56_RELATIVE_RE.search(message) or _NON_RELATIVE_GIFT_RE.search(message):
+        return codes
+    rel_codes = _gift_area_codes(message, supported)
+    non_gift = [c for c in codes if c not in _GIFT_ALL_CODES]
+    return list(dict.fromkeys([*rel_codes, *non_gift]))
+
+
+def _asks_rule_and_percentages(message: str) -> bool:
+    """Return True when a query asks for both the governing rule and percentage breakdown."""
+    t = message.lower()
+    asks_rule = bool(
+        re.search(
+            r"\b(?:what|which|applicable)\b.{0,25}\brules?\b|\brules?\b.{0,25}\b(?:applicable|percentage|percentages|rates?)\b|\bunder\s+what\s+rule\b",
+            t,
+        )
+    )
+    asks_pct = bool(re.search(r"\b(?:percentage|percentages|percent|rates?|sd|td|rf|duty)\b", t))
+    return asks_rule and asks_pct
+
+
+def _fmt_pct_short(val: Any) -> str:
+    try:
+        return f"{Decimal(str(val or '0')).normalize()}%"
+    except Exception:
+        return f"{val}%"
+
+
+def _active_duty_rate_dicts(
+    session: Session,
+    codes: list[str],
+    when: date,
+    area: Optional[str] = None,
+    property_subtype: str = "ALL",
+    duration_months: Optional[int] = None,
+) -> list[dict[str, str]]:
+    """Query active DutyRate rows from SQL as normalized dicts for rate-schedule rendering."""
+    statuses = ["VERIFIED"] if APP_ENV == "production" else ["VERIFIED", "PENDING_REVIEW"]
+    query = session.query(DutyRate).filter(
+        DutyRate.instrument_code.in_(codes),
+        DutyRate.effective_from <= when,
+        or_(DutyRate.effective_to.is_(None), DutyRate.effective_to >= when),
+        DutyRate.verification_status.in_(statuses),
+    )
+    if area:
+        query = query.filter(DutyRate.area_type.in_([area, "ALL"]))
+    if property_subtype and property_subtype != "ALL":
+        query = query.filter(DutyRate.property_subtype.in_([property_subtype, "ALL"]))
+    if duration_months is not None:
+        query = query.filter(
+            or_(DutyRate.duration_min_months.is_(None), DutyRate.duration_min_months <= duration_months),
+            or_(DutyRate.duration_max_months.is_(None), DutyRate.duration_max_months >= duration_months),
+        )
+    rows = query.order_by(DutyRate.instrument_code, DutyRate.area_type, DutyRate.property_subtype).all()
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str, str, str]] = set()
+    for row in rows:
+        code = str(row.instrument_code)
+        area_t = str(row.area_type)
+        art = str(row.article_ref)
+        subt = str(row.property_subtype or "ALL")
+        dur_min = str(row.duration_min_months) if row.duration_min_months is not None else ""
+        dur_max = str(row.duration_max_months) if row.duration_max_months is not None else ""
+        key = (code, area_t, art, subt, dur_min, dur_max)
+        if key in seen:
+            continue
+        seen.add(key)
+        eff_from = cast(date, row.effective_from)
+        eff_to = cast(Optional[date], row.effective_to)
+        out.append({
+            "lookup_date": when.isoformat(),
+            "instrument_code": code,
+            "article": art,
+            "area_type": area_t,
+            "property_subtype": subt,
+            "duration_min_months": dur_min,
+            "duration_max_months": dur_max,
+            "effective_from": eff_from.isoformat(),
+            "effective_to": eff_to.isoformat() if eff_to is not None else "current",
+            "stamp_duty_type": str(row.stamp_duty_type),
+            "stamp_duty_value": str(row.stamp_duty_value),
+            "stamp_duty_min": str(row.stamp_duty_min) if row.stamp_duty_min is not None else "",
+            "stamp_duty_max": str(row.stamp_duty_max) if row.stamp_duty_max is not None else "",
+            "transfer_duty_pct": str(row.transfer_duty_pct or 0),
+            "reg_fee_type": str(row.reg_fee_type),
+            "reg_fee_value": str(row.reg_fee_value),
+            "reg_fee_min": str(row.reg_fee_min) if row.reg_fee_min is not None else "",
+            "reg_fee_max": str(row.reg_fee_max) if row.reg_fee_max is not None else "",
+            "calc_basis": str(row.calc_basis),
+            "is_adjustable": "true" if row.is_adjustable else "false",
+            "verification_status": str(row.verification_status),
+            "authority_citation": str(row.authority_citation),
+            "sd_authority": str(getattr(row, "sd_authority", None) or row.authority_citation),
+            "td_authority": str(getattr(row, "td_authority", None) or "AP Transfer Duty"),
+            "rf_authority": str(getattr(row, "rf_authority", None) or row.authority_citation),
+        })
+    return out
+
+
+def _build_rate_rule_intro(
+    rows: list[dict[str, str]],
+    uc_amt: Decimal,
+    message: str,
+    *,
+    is_relative_gift: Optional[bool] = None,
+) -> str:
+    """Build a concise SQL-grounded rule explanation paragraph above a rate table."""
+    if not rows:
+        return ""
+    codes = {str(r.get("instrument_code") or "") for r in rows}
+    if is_relative_gift is None:
+        is_relative_gift = bool(codes) and codes.issubset({"03_05", "03_06"})
+    rel_match = _SEC56_RELATIVE_RE.search(message)
+    rel_word = rel_match.group(0).lower() if rel_match else "relative"
+
+    if is_relative_gift:
+        first = rows[0]
+        sd_short = _fmt_pct_short(first.get("stamp_duty_value"))
+        rf_short = _fmt_pct_short(first.get("reg_fee_value"))
+        rf_caps: list[str] = []
+        if first.get("reg_fee_min") and Decimal(first["reg_fee_min"]) > 0:
+            rf_caps.append(f"min {format_inr(first['reg_fee_min'], 0)}")
+        if first.get("reg_fee_max") and Decimal(first["reg_fee_max"]) > 0:
+            rf_caps.append(f"max {format_inr(first['reg_fee_max'], 0)}")
+        rf_cap_note = f" ({', '.join(rf_caps)})" if rf_caps else ""
+
+        by_code = {str(r.get("instrument_code")): r for r in rows}
+        td_parts: list[str] = []
+        if "03_05" in by_code:
+            td_parts.append(f"**{_fmt_pct_short(by_code['03_05'].get('transfer_duty_pct'))}** in Gram Panchayats (`03_05`)")
+        if "03_06" in by_code:
+            td_parts.append(f"**{_fmt_pct_short(by_code['03_06'].get('transfer_duty_pct'))}** in Municipalities/Corporations (`03_06`)")
+        td_phrase = " vs. ".join(td_parts) if td_parts else f"**{_fmt_pct_short(first.get('transfer_duty_pct'))}**"
+        uc_note = f" plus **{format_inr(uc_amt)}** CARD User Charges" if uc_amt > Decimal("0") else ""
+
+        return (
+            f"**Applicable Rule:** A gift/transfer of immovable property without monetary consideration to your **{rel_word}** "
+            f"(a qualifying **relative u/s 56(2)** of the Income Tax Act) falls under the concessional gift schedule of "
+            f"**Article 29 (`Art. 29` · G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014)** and attracts **{sd_short} SD** (Stamp Duty). "
+            f"Transfer Duty depends on jurisdiction ({td_phrase}), and Registration Fee is **{rf_short}**{rf_cap_note}{uc_note}."
+        )
+
+    first = rows[0]
+    code = str(first.get("instrument_code") or "")
+    article = str(first.get("article") or "")
+    auth = str(first.get("authority_citation") or "Indian Stamp Act, 1899 (AP Sch. I-A)")
+    sd_short = _fmt_pct_short(first.get("stamp_duty_value")) if first.get("stamp_duty_type") == "PERCENT" else format_inr(first.get("stamp_duty_value"))
+    td_short = _fmt_pct_short(first.get("transfer_duty_pct"))
+    rf_short = _fmt_pct_short(first.get("reg_fee_value")) if first.get("reg_fee_type") == "PERCENT" else format_inr(first.get("reg_fee_value"))
+    uc_note = f", plus **{format_inr(uc_amt)}** CARD User Charges" if uc_amt > Decimal("0") else ""
+    return (
+        f"**Applicable Rule:** Governed by **{article}** (`{code}`) under `{auth}`. "
+        f"Applicable statutory percentages are **SD {sd_short}**, **TD {td_short}**, and **RF {rf_short}**{uc_note}."
+    )
 
 
 def detect_deed_code(text: str) -> tuple[str, str]:
@@ -3093,11 +3299,59 @@ def _process_chat_message_impl(
             reply += "\n\n> " + " ".join(breakdown.warnings)
     else:
         uc_amt, uc_detail = _get_user_charge(session, code, exec_d, Decimal("0"))
+        is_rel_gift_lookup = (
+            code in {"03_05", "03_06"}
+            and bool(_SEC56_RELATIVE_RE.search(text))
+            and not bool(_NON_RELATIVE_GIFT_RE.search(text))
+        )
+        wants_rule_prose = _asks_rule_and_percentages(text)
+        rule_block = ""
+        if is_rel_gift_lookup:
+            rel_codes = _gift_area_codes(text)
+            rel_rate_dicts = _active_duty_rate_dicts(session, rel_codes, exec_d)
+            if rel_rate_dicts:
+                rule_intro = _build_rate_rule_intro(
+                    rel_rate_dicts, uc_amt, text, is_relative_gift=True
+                )
+                if len(rel_rate_dicts) >= 2:
+                    row_lines = []
+                    for rd in rel_rate_dicts:
+                        rf_caps = []
+                        if rd["reg_fee_min"] and Decimal(rd["reg_fee_min"]) > 0:
+                            rf_caps.append(f"min {format_inr(rd['reg_fee_min'], 0)}")
+                        if rd["reg_fee_max"] and Decimal(rd["reg_fee_max"]) > 0:
+                            rf_caps.append(f"max {format_inr(rd['reg_fee_max'], 0)}")
+                        rf_label = f"{rd['reg_fee_value']}%" + (f" ({', '.join(rf_caps)})" if rf_caps else "")
+                        area_lbl = _human_area_label(rd.get("area_type"))
+                        row_lines.append(
+                            f"| `{rd['instrument_code']}` — {rd['article']} ({area_lbl}) | {area_lbl} | **{rd['stamp_duty_value']}%** | "
+                            f"**{rd['transfer_duty_pct']}%** | **{rf_label}** | {rd['verification_status']}: SD: {rd['sd_authority']} · RF: {rd['rf_authority']} |"
+                        )
+                    reply = (
+                        f"### Statutory Rate Schedule: Gift in Favour of Relatives u/s 56(2) of IT Act (`03_05` / `03_06`)\n\n"
+                        f"{lead_prefix}"
+                        f"{rule_intro}\n\n"
+                        f"| Instrument | Jurisdiction | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | Authority |\n"
+                        f"| :--- | :--- | ---: | ---: | :--- | :--- |\n"
+                        + "\n".join(row_lines)
+                        + f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})\n\n"
+                        + "*Provide the property value or market value and confirm Gram Panchayat vs. Municipal/Urban jurisdiction to compute exact rupees.*"
+                    )
+                    return ChatResponse(reply=reply, intent="RATE_LOOKUP")
+                rule_block = f"{rule_intro}\n\n"
+        elif wants_rule_prose:
+            rule_rate_dicts = _active_duty_rate_dicts(
+                session, [code], exec_d, area=area, property_subtype=calc_subtype, duration_months=lease_months
+            )
+            if rule_rate_dicts:
+                rule_block = f"{_build_rate_rule_intro(rule_rate_dicts, uc_amt, text, is_relative_gift=False)}\n\n"
+
         reply = (
             f"### Statutory Rate Schedule: {deed_title} (`{code}`)\n\n"
             f"{lead_prefix}"
+            f"{rule_block}"
             f"**Direct Answer:** Applicable rates are **SD {breakdown.stamp_duty_rate}**, **TD {breakdown.transfer_duty_rate or '0%'}**, **RF {breakdown.reg_fee_rate}**, plus **{format_inr(uc_amt)}** User Charges{adj_note}.\n\n"
-            f"**Jurisdiction:** `{area}` · **Authority:** `{citation_str}`\n\n"
+            f"**Jurisdiction:** {_human_area_label(area)} (`{area}`) · **Authority:** `{citation_str}`\n\n"
             f"| Component | Applicable Rate / Base | Legal Authority |\n"
             f"| :--- | :--- | :--- |\n"
             f"| Stamp Duty (SD) | **{breakdown.stamp_duty_rate}** | {sd_auth} |\n"
