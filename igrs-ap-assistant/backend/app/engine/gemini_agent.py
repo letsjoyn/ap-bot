@@ -27,6 +27,7 @@ from backend.app.db.models import DutyRate
 from backend.app.engine.chatbot_orchestrator import (
     ChatResponse,
     DEED_FRIENDLY_TITLES,
+    _COUSIN_PHRASE_RE,
     _FAMILY_REL_RE,
     _NON_RELATIVE_GIFT_RE,
     _SEC56_RELATIVE_RE,
@@ -42,12 +43,17 @@ from backend.app.engine.chatbot_orchestrator import (
     _extract_ap_city_name,
     _filter_relative_gift_codes,
     _has_explicit_area_token,
+    _has_family_relative,
+    _has_sec56_relative,
     _human_area_label,
+    _is_cousin_gift_query,
     _is_dotd_dual_query,
     _is_family_transfer_advisory,
+    _is_gpa_dual_query,
     _is_jurisdiction_clarification_question,
     _is_multi_deed_schedule_query,
     _is_platform_overview_query,
+    _is_sale_agmt_vs_agpa_query,
     _is_standalone_user_charge_query,
     _mortgage_codes_for_message,
     _promote_summary_first,
@@ -335,28 +341,32 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
             candidates = ["05_09"]
     elif any(term in text for term in ("development agreement", "dagpa", "construction agreement", "builder", "developer")):
         candidates = ["01_09"] if "without gpa" in text else ["01_10"]
+    elif _is_sale_agmt_vs_agpa_query(message):
+        candidates = ["01_02", "01_11"]
     elif "agpa" in text or "agreement of sale cum gpa" in text or "agreement of sale-cum-gpa" in text:
         candidates = ["01_11"]
     elif is_attorney:
         if re.search(r"\b(?:for\s+consideration|for\s+value|consideration\s+paid)\b", text):
             candidates = ["41_03"]
-        elif _FAMILY_REL_RE.search(text) or re.search(r"\b(?:family|blood)\b", text):
+        elif _is_gpa_dual_query(message):
+            candidates = ["09_05", "09_04"]
+        elif _has_family_relative(text) or re.search(r"\b(?:family|blood)\b", text):
             candidates = ["09_05"]
         else:
             candidates = ["09_04"]
     elif "partition" in text or any(k in text for k in ("split", "splitting", "divide", "dividing", "separated share")):
-        candidates = ["04_01"] if (re.search(r"\b(?:others?|non-relative)\b", text) and not _FAMILY_REL_RE.search(text)) else ["04_02"]
+        candidates = ["04_01"] if (re.search(r"\b(?:others?|non-relative)\b", text) and not _has_family_relative(text)) else ["04_02"]
     elif re.search(r"\bleases?\b", text) or "rent agreement" in text or "rental agreement" in text:
         candidates = ["LEASE_PERPETUAL"] if any(term in text for term in ("perpetual", "more than 30 years")) else ["LEASE"]
     elif "settlement" in text and not is_attorney:
         candidates = ["03_02", "03_03"]
     elif (not is_attorney) and (not is_sale_purchase) and (
         "gift" in text or "gifting" in text or (
-            (_FAMILY_REL_RE.search(text) or bool(re.search(r"\bkids?\b", text)))
+            (_has_family_relative(text) or bool(re.search(r"\bkids?\b", text)))
             and any(g in text for g in ("giving", "give", "transfer", "transferring", "register", "registering"))
         )
     ):
-        if parse_rupee_amount(message) > Decimal("0") and _FAMILY_REL_RE.search(text) and "56(2)" not in text:
+        if parse_rupee_amount(message) > Decimal("0") and _has_family_relative(text) and not _NON_RELATIVE_GIFT_RE.search(text) and "56(2)" not in text:
             candidates = ["03_05"] if is_panchayat else ["03_06"]
         else:
             candidates = _filter_relative_gift_codes(["03_01", "03_05", "03_06", "03_07"], message, supported)
@@ -368,7 +378,7 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
     elif "sale deed" in text or ("sale" in text and "agreement" not in text) or is_sale_purchase:
         candidates = ["01_01"]
     elif "release" in text:
-        candidates = ["05_01", "05_02"] if _FAMILY_REL_RE.search(text) else ["05_02"]
+        candidates = ["05_01", "05_02"] if _has_family_relative(text) else ["05_02"]
     elif "mortgage" in text:
         candidates = _mortgage_codes_for_message(message)
     elif "deposit of title" in text or "dotd" in text or "modt" in text:
@@ -419,6 +429,8 @@ def _wants_rates_only(message: str) -> bool:
         ))
         or bool(re.search(r"(?<!non-)(?<!non\s)\brelatives?\b", text))
     )
+    if (_is_gpa_dual_query(message) or _is_cousin_gift_query(message) or _is_sale_agmt_vs_agpa_query(message)) and parse_rupee_amount(message) == Decimal("0"):
+        return True
     return asks_for_rates and not asks_for_amounts and not asks_legal_eligibility
 
 
@@ -502,7 +514,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         and not any(c in text for c in ("compare", "vs now", "vs today", "vs current", "delta"))
     )
 
-    if _is_dotd_dual_query(message):
+    if _is_dotd_dual_query(message) or ((_is_sale_agmt_vs_agpa_query(message) or _is_gpa_dual_query(message) or _is_cousin_gift_query(message)) and parse_rupee_amount(message) > Decimal("0")):
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
         return plan.model_copy(update=updates)
 
@@ -624,8 +636,8 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     )
     is_gpa_query = bool(re.search(r"\b(?:gpa|poa|spa)\b|power[\s-]+of[\s-]+attorney", text)) and not has_combo_agreement
     gift_terms = (not is_gpa_query) and any(term in text for term in ("gift", "gifting", "gift deed"))
-    recipient_known = bool(_FAMILY_REL_RE.search(text)) or any(
-        term in text for term in ("non-relative", "non relative", "friend", "stranger", "unrelated", "family", "blood")
+    recipient_known = _has_family_relative(text) or bool(_NON_RELATIVE_GIFT_RE.search(text)) or any(
+        term in text for term in ("family", "blood")
     )
     jurisdiction_known = _has_explicit_area_token(text)
     if gift_terms and parse_rupee_amount(message) > 0 and (not recipient_known or not jurisdiction_known):
@@ -701,7 +713,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         updates["jurisdiction"] = detect_area_type(message)
     elif (
         plan.jurisdiction
-        and _SEC56_RELATIVE_RE.search(message)
+        and _has_sec56_relative(message)
         and not _NON_RELATIVE_GIFT_RE.search(message)
         and set(updates.get("instrument_codes") or plan.instrument_codes).issubset({"03_05", "03_06"})
     ):
@@ -745,6 +757,14 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     if is_multi_schedule or _is_platform_overview_query(text) or _is_jurisdiction_clarification_question(text) or _detect_out_of_state_location(message) is not None:
         updates["intent"] = "LOCAL_TOOL"
         updates["include_rates"] = False
+    elif _is_cousin_gift_query(message) and amt == Decimal("0"):
+        updates["intent"] = "RATE_LOOKUP"
+        updates["include_rates"] = True
+        updates["instrument_codes"] = [c for c in ("03_07", "03_01") if c in supported]
+    elif (_is_gpa_dual_query(message) or _is_sale_agmt_vs_agpa_query(message)) and amt == Decimal("0") and resolved_codes:
+        updates["intent"] = "RATE_LOOKUP"
+        updates["include_rates"] = True
+        updates["instrument_codes"] = resolved_codes
     elif _wants_rates_only(message) and resolved_codes:
         updates["intent"] = "RATE_LOOKUP"
         updates["include_rates"] = True
@@ -958,10 +978,14 @@ def _fallback_codes(plan: ChatPlan, message: str, supported: list[str]) -> list[
 
 
 _RATE_ROW_CODE_DESCRIPTORS = {
+    "01_02": "Sale Agreement with Possession (Art. 6-B)",
+    "01_11": "Agreement of Sale cum GPA / AGPA (Art. 6-B)",
     "02_01": "Mortgage with Possession",
     "02_02": "Mortgage without Possession",
     "03_01": "Gift — Non-Relative",
     "03_07": "Gift — Others / Non-Relative",
+    "09_04": "Power to Sell (Non-Family GPA, Art. 42(g))",
+    "09_05": "Family GPA (Art. 42(e)/(g))",
     "20_01": "Will",
     "20_02": "Cancellation of Will",
     "20_03": "Codicil",
@@ -1320,7 +1344,7 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
         None
         if (
             not _has_explicit_area_token(message.lower())
-            and _SEC56_RELATIVE_RE.search(message)
+            and _has_sec56_relative(message)
             and not _NON_RELATIVE_GIFT_RE.search(message)
             and set(codes).issubset({"03_05", "03_06"})
             and len(codes) >= 2
@@ -1350,7 +1374,7 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
         uc_amt, uc_detail = _get_user_charge(session, codes[0], dates[-1], Decimal("0"))
         if uc_amt > Decimal("0"):
             rate_block += f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})"
-        if _asks_rule_and_percentages(message):
+        if _asks_rule_and_percentages(message) or _is_cousin_gift_query(message):
             intro = _build_rate_rule_intro(rows, uc_amt, message)
         else:
             intro = _build_rate_summary_line(rows, dates, uc_amt, uc_detail)
@@ -1480,6 +1504,8 @@ def run_gemini_chat(
             ))
             or bool(re.search(r"\b(?:poa|gpa|spa)\b|power[\s-]+of[\s-]+attorney", message.lower()))
             or _is_family_transfer_advisory(message)
+            or _is_sale_agmt_vs_agpa_query(message)
+            or _is_gpa_dual_query(message)
             or (bool(re.search(r"\bconvert\b", message.lower())) and any(k in message.lower() for k in ("small bit", "small bits", "34372", "acre rate", "house site", "house-site")))
         )
         if local_tool_result.intent in (
@@ -1529,7 +1555,12 @@ def run_gemini_chat(
             reply="**Direct Answer:** No matching local rate rows were found for that instrument and date, so I won't infer or guess a rate.",
             intent="RATE_NOT_FOUND",
         )
-    if plan.intent == "RATE_LOOKUP" and _wants_rates_only(message):
+    if plan.intent == "RATE_LOOKUP" and (
+        _wants_rates_only(message)
+        or _is_gpa_dual_query(message)
+        or _is_sale_agmt_vs_agpa_query(message)
+        or _is_cousin_gift_query(message)
+    ):
         return ChatResponse(reply=rate_block, intent="RATE_LOOKUP")
 
     synth_evidence = evidence

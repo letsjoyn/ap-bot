@@ -1036,6 +1036,62 @@ def test_jurisdiction_clarification_out_of_state_priority_and_ap_city_followup(s
             assert Decimal(str(t4.card_slip["total_payable"])) == Decimal("108500")
 
 
+def test_cousin_exclusion_gpa_dual_and_sale_agmt_vs_agpa(session, monkeypatch):
+    """Verify cousin exclusion from Sec. 56(2) 2% gift, Family vs Sale-Power GPA dual lookup, and 01_02 vs 01_11 RF comparison."""
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("deterministic path should not call LLM synthesis"))
+
+    q_cousin = "naa cousin brother ki house gift chesthe 2 percent sd vastada leka 5 percent aa"
+    q_gpa_dual = "nanna ki gpa ivvadaniki vs friend ki sale power tho gpa ivvadaniki sd and rf entha"
+    q_agmt_agpa = "1.5 crore property ki sale agreement with possession vs agpa rendu ki rf difference entha"
+
+    for runner in (process_chat_message, run_gemini_chat):
+        # 1. Cousin gift excludes brother match from Sec. 56(2) -> classifies as non-relative 5% SD (03_07/03_01)
+        c_res = runner(session, q_cousin)
+        assert c_res.intent == "RATE_LOOKUP"
+        assert ("03_07" in c_res.reply or "03_01" in c_res.reply) and "5.0000%" in c_res.reply
+        assert "03_05" not in c_res.reply and "03_06" not in c_res.reply
+        assert "56(2)" in c_res.reply and "G.O.Ms.No. 395" in c_res.reply
+        assert "NOT 2%" in c_res.reply or "not qualify" in c_res.reply.lower()
+
+        # Verify own brother still resolves as qualifying Sec. 56(2) relative (2% SD)
+        own_bro = runner(session, "own brother ki house gift percentages entha")
+        assert own_bro.intent == "RATE_LOOKUP"
+        assert "03_05" in own_bro.reply and "03_06" in own_bro.reply and "03_07" not in own_bro.reply
+
+        # Verify cousin gift with amount calculates 03_07 (5% SD) cleanly without defaulting to 03_06 (2%)
+        c_amt = runner(session, "gift deed of 25 lakhs to cousin sister in guntur")
+        assert c_amt.intent == "CALCULATION_OK"
+        assert c_amt.card_slip["instrument_code"] == "03_07"
+        assert c_amt.card_slip["stamp_duty_rate"] == "5.0000%"
+
+        # 2. Family GPA (09_05) vs Power-to-Sell GPA (09_04) side-by-side
+        g_res = runner(session, q_gpa_dual)
+        assert g_res.intent == "RATE_LOOKUP"
+        assert "09_05" in g_res.reply and "09_04" in g_res.reply
+        assert "1,000" in g_res.reply and ("1%" in g_res.reply or "1.0000%" in g_res.reply)
+        assert "20,000" in g_res.reply
+
+        # 3. 1.5 Cr Sale Agreement with Possession (01_02) vs AGPA (01_11) RF comparison
+        a_res = runner(session, q_agmt_agpa)
+        assert a_res.intent == "CALCULATION_OK"
+        assert a_res.card_slip is not None
+        assert "01_02" in a_res.reply and "01_11" in a_res.reply
+        assert "20,000.00" in a_res.reply and "2,000.00" in a_res.reply
+        assert "18,000.00" in a_res.reply
+        assert "6,00,000.00" in a_res.reply and "7,50,000.00" in a_res.reply
+
+        # Zero-amount comparison also shows both 01_02 and 01_11 side-by-side
+        a_rates = runner(session, "sale agreement with possession vs agpa stamp duty and registration fee difference")
+        assert a_rates.intent == "RATE_LOOKUP"
+        assert "01_02" in a_rates.reply and "01_11" in a_rates.reply
+
+
+
 
 
 

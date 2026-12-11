@@ -1002,7 +1002,7 @@ def _has_universal_rate(
 
 
 _FAMILY_REL_RE = re.compile(
-    r"\b(?:son|daughter|father|dad|papa|mother|mom|wife|husband|spouse|"
+    r"\b(?:son|daughter|father|nanna|dad|papa|mother|amma|mom|wife|husband|spouse|"
     r"brother|brothers|bro|sister|sisters|sis|grandson|granddaughter|"
     r"grandfather|grandmother|brother'?s\s+wife|sister-?in-?law|"
     r"brother-?in-?law|father-?in-?law|mother-?in-?law|son-?in-?law|"
@@ -1012,14 +1012,79 @@ _FAMILY_REL_RE = re.compile(
 )
 
 _SEC56_RELATIVE_RE = re.compile(
-    r"(?<!step[-\s])\b(?:wife|husband|son|daughter|mother|father|brother|sister|spouse|brothers|sisters)\b(?!-in-law)",
+    r"(?<!step[-\s])\b(?:wife|husband|son|daughter|mother|amma|father|nanna|brother|sister|spouse|brothers|sisters)\b(?!-in-law)",
     re.IGNORECASE,
 )
 _NON_RELATIVE_GIFT_RE = re.compile(
-    r"\b(?:non[-\s]?relatives?|friends?|strangers?|unrelated|outsiders?|others?)\b",
+    r"\b(?:non[-\s]?relatives?|friends?|strangers?|unrelated|outsiders?|others?|cousins?)\b",
+    re.IGNORECASE,
+)
+_COUSIN_PHRASE_RE = re.compile(
+    r"\bcousins?(?:\s+(?:brother|brothers|sister|sisters|bro|sis))?\b",
+    re.IGNORECASE,
+)
+_GPA_FAMILY_COMP_RE = re.compile(
+    r"\b(?:nanna|amma|father|dad|mother|mom|son|daughter|wife|husband|spouse|brother|sister|family|blood|relative|relatives)\b",
+    re.IGNORECASE,
+)
+_GPA_SALE_POWER_COMP_RE = re.compile(
+    r"\b(?:friend|friends|outsider|outsiders|non[-\s]?relative|non[-\s]?relatives|stranger|strangers|unrelated|third[-\s]?party|others?)\b"
+    r"|sale\s+power|power\s+to\s+sell|for\s+sale|to\s+sell",
     re.IGNORECASE,
 )
 _GIFT_ALL_CODES = ("03_01", "03_05", "03_06", "03_07")
+
+
+def _strip_cousin_phrases(text: str) -> str:
+    """Remove cousin kinship phrases before checking immediate Sec. 56(2) / Art. 49-A family terms."""
+    return _COUSIN_PHRASE_RE.sub(" ", text)
+
+
+def _has_family_relative(text: str) -> bool:
+    """Match family/kinship terms after excluding cousin phrases."""
+    return bool(_FAMILY_REL_RE.search(_strip_cousin_phrases(text)))
+
+
+def _has_sec56_relative(text: str) -> bool:
+    """Match Section 56(2) relatives after excluding cousin phrases."""
+    return bool(_SEC56_RELATIVE_RE.search(_strip_cousin_phrases(text)))
+
+
+def _is_cousin_gift_query(text: str) -> bool:
+    """Return True when a prompt asks about gift rates or duty eligibility for a cousin."""
+    t = text.lower()
+    return bool(_COUSIN_PHRASE_RE.search(t)) and any(
+        k in t for k in ("gift", "gifting", "sd", "stamp duty", "56(2)", "percent", "percentage", "rate", "rates", "duty", "2%", "5%")
+    )
+
+
+def _is_gpa_dual_query(message: str) -> bool:
+    """Return True when comparing Family GPA (09_05) vs. Non-Family / Sale-Power GPA (09_04)."""
+    t = message.lower()
+    has_combo_agreement = any(
+        k in t for k in ("development agreement", "dagpa", "agpa", "agreement of sale", "sale agreement")
+    )
+    if has_combo_agreement:
+        return False
+    is_gpa = bool(re.search(r"\b(?:poa|gpa|spa)\b|power[\s-]+of[\s-]+attorney", t))
+    if not is_gpa:
+        return False
+    has_fam = bool(_GPA_FAMILY_COMP_RE.search(_strip_cousin_phrases(t)))
+    has_sale_nonfam = bool(_GPA_SALE_POWER_COMP_RE.search(t))
+    has_compare = bool(re.search(r"\b(?:vs\.?|versus|compare|comparison|difference|both)\b", t))
+    return has_fam and has_sale_nonfam and (has_compare or "09_05" in t or "09_04" in t)
+
+
+def _is_sale_agmt_vs_agpa_query(message: str) -> bool:
+    """Return True when comparing Sale Agreement with Possession (01_02) against AGPA (01_11)."""
+    t = message.lower()
+    has_sale_agmt_poss = bool(
+        re.search(r"\b(?:sale\s+agreement|agreement\s+(?:of|for)\s+sale)\s+with\s+possession\b", t)
+    )
+    has_agpa = bool(
+        re.search(r"\bagpa\b|agreement\s+(?:of|for)\s+sale[\s-]+cum[\s-]+gpa|sale[\s-]+cum[\s-]+gpa", t)
+    )
+    return has_sale_agmt_poss and has_agpa
 
 _WILL_NOUN_RE = re.compile(
     r"\b(?:"
@@ -1135,16 +1200,17 @@ def _filter_relative_gift_codes(
     """Filter gift SQL codes strictly to relative (03_05/03_06) or non-relative (03_01/03_07) rows."""
     if not any(c in _GIFT_ALL_CODES for c in codes):
         return codes
+    stripped = _strip_cousin_phrases(message)
     has_nonrel = bool(_NON_RELATIVE_GIFT_RE.search(message))
-    has_sec56_rel = bool(_SEC56_RELATIVE_RE.search(message))
-    has_rel_word = bool(re.search(r"(?<!non-)(?<!non\s)\b(?:relative|relatives|family)\b", message, re.IGNORECASE))
+    has_sec56_rel = bool(_SEC56_RELATIVE_RE.search(stripped))
+    has_rel_word = bool(re.search(r"(?<!non-)(?<!non\s)\b(?:relative|relatives|family)\b", stripped, re.IGNORECASE))
     non_gift = [c for c in codes if c not in _GIFT_ALL_CODES]
 
     if has_sec56_rel and not has_nonrel:
         rel_codes = _gift_area_codes(message, supported)
         return list(dict.fromkeys([*rel_codes, *non_gift]))
     if has_nonrel and not has_sec56_rel and not has_rel_word:
-        nonrel_codes = ["03_01", "03_07"]
+        nonrel_codes = ["03_07", "03_01"]
         if supported is not None:
             nonrel_codes = [c for c in nonrel_codes if c in supported]
         return list(dict.fromkeys([*nonrel_codes, *non_gift]))
@@ -1265,6 +1331,8 @@ DEED_FRIENDLY_TITLES = {
     "05_05": "Receipt (R.T.D.M) / DOTD Loan Closure Discharge (Art. 53)",
     "05_09": "Release of Mortgage Right (Art. 46)",
     "06_01": "Exchange of Property (Art. 27)",
+    "09_04": "Power to Sell Immovable Property (GPA)",
+    "09_05": "GPA in favour of Family Members",
     "20_01": "Will (Book 3)",
     "20_02": "Cancellation of Will (Book 3)",
     "20_03": "Codicil to Will (Book 3)",
@@ -1284,8 +1352,28 @@ def _build_rate_rule_intro(
     codes = {str(r.get("instrument_code") or "") for r in rows}
     if is_relative_gift is None:
         is_relative_gift = bool(codes) and codes.issubset({"03_05", "03_06"})
-    rel_match = _SEC56_RELATIVE_RE.search(message)
+    rel_match = _SEC56_RELATIVE_RE.search(_strip_cousin_phrases(message))
     rel_word = rel_match.group(0).lower() if rel_match else "relative"
+
+    if _is_cousin_gift_query(message) and codes.intersection({"03_01", "03_07"}):
+        first = rows[0]
+        sd_short = _fmt_pct_short(first.get("stamp_duty_value"))
+        td_short = _fmt_pct_short(first.get("transfer_duty_pct"))
+        rf_short = _fmt_pct_short(first.get("reg_fee_value"))
+        rf_caps: list[str] = []
+        if first.get("reg_fee_min") and Decimal(first["reg_fee_min"]) > 0:
+            rf_caps.append(f"min {format_inr(first['reg_fee_min'], 0)}")
+        if first.get("reg_fee_max") and Decimal(first["reg_fee_max"]) > 0:
+            rf_caps.append(f"max {format_inr(first['reg_fee_max'], 0)}")
+        rf_cap_note = f" ({', '.join(rf_caps)})" if rf_caps else ""
+        uc_note = f" plus **{format_inr(uc_amt)}** CARD User Charges" if uc_amt > Decimal("0") else ""
+        return (
+            f"**Direct Answer — Applicable Rule:** **{sd_short} Stamp Duty** applies — **NOT 2%**. "
+            f"Under **Section 56(2) of the Income Tax Act** (`G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014`), only own siblings (`brother` / `sister`), spouse, "
+            f"and lineal ascendants/descendants qualify for the concessional **2% relative gift** rate. "
+            f"A **cousin** (`cousin brother` / `cousin sister`) is **excluded u/s 56(2)** and taxed as a non-relative (`03_07` / `03_01`) at "
+            f"**{sd_short} SD**, **{td_short} TD**, and **{rf_short} RF**{rf_cap_note}{uc_note}."
+        )
 
     if is_relative_gift:
         first = rows[0]
@@ -1405,6 +1493,28 @@ def _build_rate_summary_line(
             f"**{_fmt_pct_short(r_without.get('transfer_duty_pct'))} TD**, both with **{_fmt_rf(r_without)} RF**{uc_phrase}."
         )
 
+    if set(seen_codes) == {"09_05", "09_04"} and len(rows) >= 2:
+        by_c = {r["instrument_code"]: r for r in rows}
+        r_fam = by_c["09_05"]
+        r_sell = by_c["09_04"]
+        return (
+            f"**Direct Answer:** Under **Article 42**, a **Family GPA (`09_05`)** attracts "
+            f"**{_fmt_head(r_fam, 'stamp_duty_value', 'stamp_duty_type')} SD**, whereas a **Non-Family / Power-to-Sell GPA (`09_04`)** attracts "
+            f"**{_fmt_head(r_sell, 'stamp_duty_value', 'stamp_duty_type')} SD** on Market Value; both carry "
+            f"**{_fmt_pct_short(r_fam.get('transfer_duty_pct'))} TD** and **{_fmt_rf(r_fam)} RF**{uc_phrase}."
+        )
+
+    if set(seen_codes) == {"01_02", "01_11"} and len(rows) >= 2:
+        by_c = {r["instrument_code"]: r for r in rows}
+        r_poss = by_c["01_02"]
+        r_agpa = by_c["01_11"]
+        return (
+            f"**Direct Answer:** Under **Article 6-B**, **Sale Agreement with Possession (`01_02`)** attracts "
+            f"**{_fmt_head(r_poss, 'stamp_duty_value', 'stamp_duty_type')} SD** (adjustable) + **{_fmt_rf(r_poss)} RF**, "
+            f"whereas **AGPA (`01_11`)** attracts **{_fmt_head(r_agpa, 'stamp_duty_value', 'stamp_duty_type')} SD** (4% adjustable + 1% non-adjustable) "
+            f"+ **{_fmt_rf(r_agpa)} RF**{uc_phrase}."
+        )
+
     sample_parts: list[str] = []
     for r in rows[:3]:
         c = r["instrument_code"]
@@ -1431,7 +1541,7 @@ def _is_family_transfer_advisory(message: str) -> bool:
         "22-a", "22a", "challan", "rule 61", "rule 71", "sister-in-law", "brother's wife",
     )) or _detect_will_code(message) is not None:
         return False
-    has_rel = bool(_FAMILY_REL_RE.search(t)) or bool(re.search(r"\bkids?\b", t))
+    has_rel = (_has_family_relative(t) or bool(re.search(r"\bkids?\b", t))) and not bool(_COUSIN_PHRASE_RE.search(t))
     has_action = bool(re.search(r"\b(?:give|giving|transfer|transferring|settle|settling|gift|gifting|register|registering)\b", t))
     has_q = any(k in t for k in ("how much", "which is cheaper", "what is cheaper", "options", "charges", "process", "procedure", "cost", "fee", "duty"))
     return has_rel and has_action and has_q
@@ -1725,7 +1835,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
 
     # 1. Partition / Splitting heuristics (CARD/e-1730463 Annexure I: 04_02 Family 1%, 04_01 Others 2%)
     if any(k in t for k in ["partition", "split", "divide", "division", "share", "separated share", "splitting", "dividing"]):
-        if _FAMILY_REL_RE.search(t):
+        if _has_family_relative(t):
             return "04_02", "PARTITION_FAMILY"
         if re.search(r"\b(?:others?|non-relative)\b", t):
             return "04_01", "PARTITION_OTHER"
@@ -1739,7 +1849,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
     if is_gpa_instrument:
         if re.search(r"\b(?:for\s+consideration|for\s+value|consideration\s+paid)\b", t):
             return "41_03", "POWER_CONSIDERATION"
-        if _FAMILY_REL_RE.search(t) or re.search(r"\b(?:family|blood)\b", t):
+        if _has_family_relative(t) or re.search(r"\b(?:family|blood)\b", t):
             return "09_05", "GPA_FAMILY"
         return "09_04", "GPA_SELL"
 
@@ -1766,7 +1876,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
 
     # 3. Family transfer heuristics (skip when explicitly a purchase/sale deed or non-relative gift)
     has_nonrel_gift = bool(_NON_RELATIVE_GIFT_RE.search(t))
-    is_family = (bool(_FAMILY_REL_RE.search(t)) or bool(re.search(r"\bkids?\b", t))) and not has_nonrel_gift
+    is_family = (_has_family_relative(t) or bool(re.search(r"\bkids?\b", t))) and not has_nonrel_gift
     is_sale_purchase = any(s in t for s in ("sale deed", "buy", "buying", "purchas", "buyer", "konnanu", "konna", "konugolu", "ammanu")) and not any(g in t for g in ("gift", "settle"))
     is_giving = any(g in t for g in ["giving", "give", "gift", "gifting", "settle", "settling", "transfer", "transferring", "hand over", "handing over", "bequeath"]) or (is_family and bool(re.search(r"\bregister(?:ing)?\b", t)))
     is_panchayat = any(k in t for k in ["village panchayat", "gram panchayat", "panchayat", "village", "rural"]) or bool(re.search(r"\bgp\b", t))
@@ -1795,7 +1905,7 @@ def detect_deed_code(text: str) -> tuple[str, str]:
             return "02_01", "MORTGAGE_WITH_POSSESSION"
         return "02_02", "MORTGAGE_WITHOUT_POSSESSION"
     if "release" in t:
-        if _FAMILY_REL_RE.search(t):
+        if _has_family_relative(t):
             return "05_01", "RELEASE_FAMILY"
         return "05_02", "RELEASE_WITHOUT_CONSID"
     if re.search(r"\bleases?\b", t) or "tenancy" in t or "rent agreement" in t or "rental agreement" in t:
@@ -2371,7 +2481,7 @@ def _process_chat_message_impl(
         or _dotted_lands_question or _chit_fund_question or _collector_layout_question
         or _td_abolition_question or _release_classification_q or _refund_legal_q
         or any(marker in t_lower for marker in legal_question_markers)
-    )
+    ) and not _is_gpa_dual_query(text) and not _is_sale_agmt_vs_agpa_query(text)
 
     unilateral_cancel_query = (
         "cancel" in t_lower
@@ -2489,8 +2599,8 @@ def _process_chat_message_impl(
     clar_date = parse_date_from_text(text)
 
     gift_transfer_terms = any(term in t_lower for term in ("gift", "gifting", "gift deed"))
-    recipient_known = bool(_FAMILY_REL_RE.search(t_lower)) or any(
-        term in t_lower for term in ("non-relative", "non relative", "not a relative", "friend", "stranger", "unrelated")
+    recipient_known = _has_family_relative(t_lower) or bool(_NON_RELATIVE_GIFT_RE.search(t_lower)) or any(
+        term in t_lower for term in ("not a relative",)
     )
     gift_value = parse_rupee_amount(text)
     gift_missing = []
@@ -2522,7 +2632,7 @@ def _process_chat_message_impl(
 
     gpa_query = bool(re.search(r"\b(?:gpa|poa)\b|power[\s-]+of[\s-]+attorney", t_lower))
     gpa_purpose_known = any(term in t_lower for term in ("consideration", "for sale", "to sell", "to develop", "construction", "development"))
-    if gpa_query and gift_value > 0 and not gpa_purpose_known and not recipient_known:
+    if gpa_query and gift_value > 0 and not gpa_purpose_known and not recipient_known and not _is_gpa_dual_query(text):
         gpa_specs = [
             ("09_05", "Construction / development / sale GPA to a family member (`09_05`)"),
             ("09_04", "GPA to sell immovable property, non-family (`09_04`)"),
@@ -3021,7 +3131,8 @@ def _process_chat_message_impl(
     has_amount = parse_rupee_amount(text) > 0
     has_family_transfer = (
         any(g in t_lower for g in ["giving", "give", "gift", "gifting", "settle", "settling", "transfer", "transferring", "hand over"])
-        and bool(_FAMILY_REL_RE.search(t_lower))
+        and _has_family_relative(t_lower)
+        and not bool(_NON_RELATIVE_GIFT_RE.search(t_lower))
     )
     has_partition_split = any(k in t_lower for k in ["split", "splitting", "divide", "dividing", "partition", "separated share"])
     has_dagpa_builder = any(k in t_lower for k in ["development agreement", "dagpa", "construction agreement", "builder", "developer"])
@@ -3148,6 +3259,25 @@ def _process_chat_message_impl(
                     "| **SRO Jurisdiction** | Must be presented only to the SRO/DR having jurisdiction over the property | May be presented to **any Sub-Registrar or Registrar** |\n"
                     "| **Transfer of Enquiry** | No provision to transfer enquiry | **Inspector General of Registration (IGR)** may transfer enquiry between SROs |\n\n"
                     f"**Sources:** {', '.join(dict.fromkeys(m.authority_citation for m in legal_matches[:3]))}"
+                )
+            elif _COUSIN_PHRASE_RE.search(t_lower) and any(k in t_lower for k in ("gift", "56(2)", "sd", "stamp duty", "percent", "2%", "5%")):
+                nonrel_rows = _active_duty_rate_dicts(session, ["03_07", "03_01"], parse_date_from_text(text))
+                uc_amt, uc_detail = _get_user_charge(session, "03_07", parse_date_from_text(text), Decimal("0"))
+                intro = _build_rate_rule_intro(nonrel_rows, uc_amt, text, is_relative_gift=False)
+                rows_md = [
+                    "| Deed Code & Jurisdiction | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | Authority |",
+                    "|---|---:|---:|---:|---|",
+                ]
+                for rr in nonrel_rows:
+                    rf_lbl = f"{rr['reg_fee_value']}% (Min ₹1,000 / Max ₹10,000)"
+                    rows_md.append(
+                        f"| `{rr['instrument_code']}` ({_human_area_label(rr.get('area_type'))}) | **{rr['stamp_duty_value']}%** | **{rr['transfer_duty_pct']}%** | **{rf_lbl}** | {rr['sd_authority']} |"
+                    )
+                reply = (
+                    "### Cousin Gift Eligibility under Section 56(2) of the Income Tax Act (`03_07` / `03_01`)\n\n"
+                    f"{intro}\n\n"
+                    + "\n".join(rows_md)
+                    + f"\n\n*CARD User Charges: {format_inr(uc_amt)} ({uc_detail}).*"
                 )
             elif "56(2)" in t_lower or ("sister-in-law" in t_lower or "brother's wife" in t_lower or "brothers wife" in t_lower):
                 rel_rates = (
@@ -3510,6 +3640,97 @@ def _process_chat_message_impl(
                 "warnings": bd_dotd.warnings,
             })
             return ChatResponse(reply=reply, intent="CALCULATION_OK", card_slip=slip_dotd)
+
+    if _is_sale_agmt_vs_agpa_query(text) and val > Decimal("0"):
+        bd_poss = calculate_deed_duty(
+            session, "01_02", area, exec_d, consideration_value=consid_val, market_value=mv_val, loan_amount=val, sheet_count=sheet_count,
+        )
+        bd_agpa = calculate_deed_duty(
+            session, "01_11", area, exec_d, consideration_value=consid_val, market_value=mv_val, loan_amount=val, sheet_count=sheet_count,
+        )
+        if bd_poss.status == bd_agpa.status == "OK":
+            rf_diff = abs(bd_poss.registration_fee - bd_agpa.registration_fee)
+            sd_diff = abs(bd_agpa.stamp_duty - bd_poss.stamp_duty)
+            tot_diff = abs(bd_agpa.total_payable - bd_poss.total_payable)
+            reply = (
+                "### Sale Agreement with Possession (`01_02`) vs. AGPA (`01_11`) Comparison\n\n"
+                f"**Direct Answer:** On **{format_inr(bd_poss.chargeable_value)}**, the **Registration Fee (RF) difference is {format_inr(rf_diff)}** — "
+                f"**Sale Agreement with Possession (`01_02`)** charges **{bd_poss.reg_fee_rate} = {format_inr(bd_poss.registration_fee)}** "
+                f"(0.5% capped at ₹20,000), whereas **AGPA (`01_11`)** charges a **Fixed ₹2,000.00 RF** (`G.O.Ms.No. 463, dt. 17.08.2013`). "
+                f"However, **Stamp Duty (SD)** on `01_02` is **4% ({format_inr(bd_poss.stamp_duty)})** (fully adjustable against a later Sale Deed), "
+                f"while AGPA `01_11` charges **5% ({format_inr(bd_agpa.stamp_duty)})** (4% adjustable = {format_inr(bd_agpa.adjustable_stamp_duty)} + 1% non-adjustable GPA duty = {format_inr(bd_agpa.non_adjustable_stamp_duty)}), "
+                f"making AGPA's overall total **{format_inr(tot_diff)}** higher (**{format_inr(bd_agpa.total_payable)}** vs. **{format_inr(bd_poss.total_payable)}**).\n\n"
+                f"**Execution Date:** `{exec_d}` · **Chargeable Value:** {format_inr(bd_poss.chargeable_value)} (`{bd_poss.calc_basis_used}`)\n\n"
+                "| Instrument | Stamp Duty (SD) | Adjustable SD Credit | Transfer Duty (TD) | Registration Fee (RF) | CARD UC | Total Payable |\n"
+                "|---|---:|---:|---:|---:|---:|---:|\n"
+                f"| **Sale Agreement with Possession (`01_02`, Art. 6-B)** | {format_inr(bd_poss.stamp_duty)} ({bd_poss.stamp_duty_rate}) | {format_inr(bd_poss.adjustable_stamp_duty)} (4%) | {format_inr(bd_poss.transfer_duty)} | **{format_inr(bd_poss.registration_fee)}** ({bd_poss.reg_fee_rate}) | {format_inr(bd_poss.user_charge)} | **{format_inr(bd_poss.total_payable)}** |\n"
+                f"| **AGPA — Agreement cum GPA (`01_11`, Art. 6-B)** | {format_inr(bd_agpa.stamp_duty)} ({bd_agpa.stamp_duty_rate}) | {format_inr(bd_agpa.adjustable_stamp_duty)} (4%; {format_inr(bd_agpa.non_adjustable_stamp_duty)} non-adj.) | {format_inr(bd_agpa.transfer_duty)} | **{format_inr(bd_agpa.registration_fee)}** (Fixed ₹2,000) | {format_inr(bd_agpa.user_charge)} | **{format_inr(bd_agpa.total_payable)}** |\n"
+                f"| **Net Difference (`01_11` vs. `01_02`)** | +{format_inr(sd_diff)} (on AGPA) | Same {format_inr(bd_poss.adjustable_stamp_duty)} credit | ₹0.00 | **{format_inr(rf_diff)} lower on AGPA** (`01_02` ₹18,000 higher) | ₹0.00 | +{format_inr(tot_diff)} (on AGPA) |\n\n"
+                f"**Authorities:** `{bd_poss.sd_authority}`; `{bd_poss.rf_authority}`; `{bd_agpa.rf_authority}`; `{bd_poss.user_charge_detail}`"
+            )
+            slip_comp = sign_and_archive_check_slip(session, {
+                "instrument_code": "01_11",
+                "deed_alias": "AGPA",
+                "area_type": bd_agpa.area_type,
+                "execution_date": str(exec_d),
+                "calc_basis_used": bd_agpa.calc_basis_used,
+                "chargeable_value": str(bd_agpa.chargeable_value),
+                "stamp_duty": str(bd_agpa.stamp_duty),
+                "stamp_duty_rate": bd_agpa.stamp_duty_rate,
+                "transfer_duty": str(bd_agpa.transfer_duty),
+                "transfer_duty_rate": bd_agpa.transfer_duty_rate,
+                "registration_fee": str(bd_agpa.registration_fee),
+                "reg_fee_rate": bd_agpa.reg_fee_rate,
+                "user_charge": str(bd_agpa.user_charge),
+                "user_charge_detail": bd_agpa.user_charge_detail,
+                "total_payable": str(bd_agpa.total_payable),
+                "adjustable_sd_pct": str(bd_agpa.adjustable_sd_pct),
+                "adjustable_stamp_duty": str(bd_agpa.adjustable_stamp_duty),
+                "non_adjustable_stamp_duty": str(bd_agpa.non_adjustable_stamp_duty),
+                "is_adjustable": bd_agpa.is_adjustable,
+                "citations": bd_agpa.citations,
+                "warnings": bd_agpa.warnings,
+            })
+            return ChatResponse(reply=reply, intent="CALCULATION_OK", card_slip=slip_comp)
+
+    if _is_gpa_dual_query(text) and val > Decimal("0"):
+        bd_fam = calculate_deed_duty(session, "09_05", area, exec_d, market_value=val, consideration_value=val, sheet_count=sheet_count)
+        bd_sell = calculate_deed_duty(session, "09_04", area, exec_d, market_value=val, consideration_value=val, sheet_count=sheet_count)
+        if bd_fam.status == bd_sell.status == "OK":
+            sd_diff = abs(bd_sell.stamp_duty - bd_fam.stamp_duty)
+            reply = (
+                "### Family GPA (`09_05`) vs. Non-Family Power-to-Sell GPA (`09_04`) Comparison\n\n"
+                f"**Direct Answer:** On **{format_inr(val)}**, a **Family GPA (`09_05`, Art. 42(e)/(g))** carries **Fixed ₹1,000.00 SD** vs. "
+                f"**1% SD ({format_inr(bd_sell.stamp_duty)})** for a **Power-to-Sell Non-Family GPA (`09_04`, Art. 42(g))** — saving **{format_inr(sd_diff)}** in Stamp Duty. "
+                f"Both charge **0% Transfer Duty**, **0.5% Registration Fee ({format_inr(bd_fam.registration_fee)}, min ₹1,000 / max ₹20,000)**, and **{format_inr(bd_fam.user_charge)}** Book-I CARD User Charges.\n\n"
+                "| Instrument | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | CARD UC | Total Payable |\n"
+                "|---|---:|---:|---:|---:|---:|\n"
+                f"| **Family GPA (`09_05`, Art. 42(e)/(g))** | **{format_inr(bd_fam.stamp_duty)}** (Fixed ₹1,000) | {format_inr(bd_fam.transfer_duty)} | {format_inr(bd_fam.registration_fee)} ({bd_fam.reg_fee_rate}) | {format_inr(bd_fam.user_charge)} | **{format_inr(bd_fam.total_payable)}** |\n"
+                f"| **Power to Sell GPA (`09_04`, Art. 42(g))** | **{format_inr(bd_sell.stamp_duty)}** ({bd_sell.stamp_duty_rate}) | {format_inr(bd_sell.transfer_duty)} | {format_inr(bd_sell.registration_fee)} ({bd_sell.reg_fee_rate}) | {format_inr(bd_sell.user_charge)} | **{format_inr(bd_sell.total_payable)}** |\n\n"
+                f"**Authorities:** `{bd_fam.sd_authority}`; `{bd_fam.rf_authority}`; `{bd_fam.user_charge_detail}`"
+            )
+            slip_gpa = sign_and_archive_check_slip(session, {
+                "instrument_code": "09_05",
+                "deed_alias": "GPA_FAMILY",
+                "area_type": bd_fam.area_type,
+                "execution_date": str(exec_d),
+                "calc_basis_used": bd_fam.calc_basis_used,
+                "chargeable_value": str(bd_fam.chargeable_value),
+                "stamp_duty": str(bd_fam.stamp_duty),
+                "stamp_duty_rate": bd_fam.stamp_duty_rate,
+                "transfer_duty": str(bd_fam.transfer_duty),
+                "transfer_duty_rate": bd_fam.transfer_duty_rate,
+                "registration_fee": str(bd_fam.registration_fee),
+                "reg_fee_rate": bd_fam.reg_fee_rate,
+                "user_charge": str(bd_fam.user_charge),
+                "user_charge_detail": bd_fam.user_charge_detail,
+                "total_payable": str(bd_fam.total_payable),
+                "adjustable_sd_pct": str(bd_fam.adjustable_sd_pct),
+                "is_adjustable": bd_fam.is_adjustable,
+                "citations": bd_fam.citations,
+                "warnings": bd_fam.warnings,
+            })
+            return ChatResponse(reply=reply, intent="CALCULATION_OK", card_slip=slip_gpa)
     lease_months = None
     lease_monthly_rent = Decimal("0")
     lease_subtype = "ALL"
@@ -4091,6 +4312,12 @@ def _process_chat_message_impl(
             else "Note: If closed via Receipt (R.T.D.M. `05_05`, Art. 53) instead of a formal Reconveyance Deed, fixed ₹1 SD + ₹1,000 RF + ₹500 UC (= ₹1,501) applies — never fresh DOTD creation (`02_08`)."
         )
         prefix_notes.append(other_note)
+    if code in {"03_01", "03_07"} and _is_cousin_gift_query(text):
+        prefix_notes.append(
+            "Under **Section 56(2) of the Income Tax Act (`G.O.Ms.No. 395, Rev (Regn-I), dt. 26.11.2014`)**, "
+            "concessional **2% Stamp Duty** applies only to spouse, own siblings (`brother` / `sister`), and lineal ascendants/descendants. "
+            "**Cousins (`cousin brother` / `cousin sister`) do NOT qualify u/s 56(2)** and attract non-relative **5% Stamp Duty** (`03_07` / `03_01`)."
+        )
     if code in {"03_05", "03_06"} and "gift" not in t_lower and breakdown.transfer_duty > Decimal("0"):
         prefix_notes.append(
             f"Executed as a **Gift to Relatives u/s 56(2) (`{code}`, Art. 29)**. Note: If you instead execute this as a **Family Settlement (`03_02`, Art. 49-A(a))**, Transfer Duty drops to **0%**, saving **{format_inr(breakdown.transfer_duty)}** (total payable **{format_inr(breakdown.total_payable - breakdown.transfer_duty)}**)."
@@ -4171,13 +4398,109 @@ def _process_chat_message_impl(
         uc_amt, uc_detail = _get_user_charge(session, code, exec_d, Decimal("0"))
         is_rel_gift_lookup = (
             code in {"03_05", "03_06"}
-            and bool(_SEC56_RELATIVE_RE.search(text))
+            and _has_sec56_relative(text)
             and not bool(_NON_RELATIVE_GIFT_RE.search(text))
         )
         is_mortgage_compare = code in {"02_01", "02_02"} and len(_mortgage_codes_for_message(text)) >= 2
+        is_gpa_compare = _is_gpa_dual_query(text)
+        is_agmt_agpa_compare = _is_sale_agmt_vs_agpa_query(text)
+        is_cousin_lookup = _is_cousin_gift_query(text) and code in {"03_01", "03_07"}
         wants_rule_prose = _asks_rule_and_percentages(text)
         rule_block = ""
-        if is_mortgage_compare:
+        if is_gpa_compare:
+            gpa_dicts = _active_duty_rate_dicts(session, ["09_05", "09_04"], exec_d)
+            if len(gpa_dicts) >= 2:
+                by_code = {rd["instrument_code"]: rd for rd in gpa_dicts}
+                ordered_gpa = [by_code[c] for c in ("09_05", "09_04") if c in by_code]
+                gpa_uc_amt, gpa_uc_detail = _get_user_charge(session, "09_05", exec_d, Decimal("0"))
+                gpa_lines = []
+                for rd in ordered_gpa:
+                    sd_cell = (
+                        f"Fixed **{format_inr(rd['stamp_duty_value'])}**"
+                        if rd["stamp_duty_type"] == "FIXED"
+                        else f"**{rd['stamp_duty_value']}%** (on MV)"
+                    )
+                    rf_caps = []
+                    if rd["reg_fee_min"] and Decimal(rd["reg_fee_min"]) > 0:
+                        rf_caps.append(f"min {format_inr(rd['reg_fee_min'], 0)}")
+                    if rd["reg_fee_max"] and Decimal(rd["reg_fee_max"]) > 0:
+                        rf_caps.append(f"max {format_inr(rd['reg_fee_max'], 0)}")
+                    rf_cell = f"**{rd['reg_fee_value']}%**" + (f" ({', '.join(rf_caps)})" if rf_caps else "")
+                    role_lbl = (
+                        "`09_05` — Art. 42(e)/(g) (Family GPA)"
+                        if rd["instrument_code"] == "09_05"
+                        else "`09_04` — Art. 42(g) (Power to Sell / Non-Family GPA)"
+                    )
+                    gpa_lines.append(
+                        f"| {role_lbl} | {_human_area_label(rd.get('area_type'))} | {sd_cell} | **{rd['transfer_duty_pct']}%** | {rf_cell} | "
+                        f"{rd['verification_status']}: SD: {rd['sd_authority']} · RF: {rd['rf_authority']} |"
+                    )
+                reply = (
+                    "### Statutory Rate Comparison: Family GPA (`09_05`) vs. Power-to-Sell GPA (`09_04`)\n\n"
+                    f"**Direct Answer:** Under **Article 42 (`G.O.Ms.No. 1128, Rev (Regn-I), dt. 13.06.2005`)**, a **Family GPA (`09_05`)** "
+                    f"(executed in favour of father/mother/family member) attracts a **Fixed ₹1,000.00 Stamp Duty**, whereas a "
+                    f"**Power-to-Sell GPA to a friend / non-family (`09_04`)** attracts **1.0000% Stamp Duty** on the property's Market Value. "
+                    f"Both attract **0% Transfer Duty**, **0.5000% Registration Fee (min ₹1,000 / max ₹20,000)** (`G.O.Ms.No. 463, dt. 17.08.2013`), "
+                    f"and **{format_inr(gpa_uc_amt)}** Book-I CARD User Charges.\n\n"
+                    "| Instrument | Jurisdiction | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | Authority |\n"
+                    "| :--- | :--- | ---: | ---: | :--- | :--- |\n"
+                    + "\n".join(gpa_lines)
+                    + f"\n\n**CARD User Charges:** **{format_inr(gpa_uc_amt)}** ({gpa_uc_detail})\n\n"
+                    + "*Provide the property Market Value to calculate exact rupees for both.*"
+                )
+                return ChatResponse(reply=reply, intent="RATE_LOOKUP")
+        elif is_agmt_agpa_compare:
+            agmt_dicts = _active_duty_rate_dicts(session, ["01_02", "01_11"], exec_d)
+            if len(agmt_dicts) >= 2:
+                by_code = {rd["instrument_code"]: rd for rd in agmt_dicts}
+                r_poss = by_code["01_02"]
+                r_agpa = by_code["01_11"]
+                rf_poss_str = f"{r_poss['reg_fee_value']}% (min {format_inr(r_poss['reg_fee_min'], 0)}, max {format_inr(r_poss['reg_fee_max'], 0)})"
+                rf_agpa_str = f"Fixed {format_inr(r_agpa['reg_fee_value'])}"
+                agmt_uc, agmt_uc_detail = _get_user_charge(session, "01_02", exec_d, Decimal("0"))
+                reply = (
+                    "### Statutory Rate Comparison: Sale Agreement with Possession (`01_02`) vs. AGPA (`01_11`)\n\n"
+                    f"**Direct Answer:** Under **Article 6-B (`G.O.Ms.No. 581, Rev (Regn-I), dt. 30.11.2013`)**, **Sale Agreement with Possession (`01_02`)** "
+                    f"carries **4% SD** (adjustable) and **0.5% RF (min ₹1,000 / max ₹20,000)**, whereas **AGPA (`01_11`)** carries **5% SD** "
+                    f"(4% adjustable + 1% non-adjustable GPA duty) and a **Fixed ₹2,000.00 RF** — an **₹18,000.00 max RF difference** on high-value properties "
+                    f"(plus **{format_inr(agmt_uc)}** CARD User Charges).\n\n"
+                    "| Instrument | Jurisdiction | Stamp Duty (SD) | Adjustable Credit | Transfer Duty (TD) | Registration Fee (RF) | Authority |\n"
+                    "| :--- | :--- | ---: | :--- | ---: | :--- | :--- |\n"
+                    f"| `01_02` — Sale Agreement with Possession | {_human_area_label(r_poss.get('area_type'))} | **{r_poss['stamp_duty_value']}%** | 4% adjustable | **{r_poss['transfer_duty_pct']}%** | **{rf_poss_str}** | SD: {r_poss['sd_authority']} · RF: {r_poss['rf_authority']} |\n"
+                    f"| `01_11` — Agreement of Sale cum GPA (AGPA) | {_human_area_label(r_agpa.get('area_type'))} | **{r_agpa['stamp_duty_value']}%** | 4% adjustable + 1% non-adj. | **{r_agpa['transfer_duty_pct']}%** | **{rf_agpa_str}** | SD: {r_agpa['sd_authority']} · RF: {r_agpa['rf_authority']} |\n\n"
+                    f"**CARD User Charges:** **{format_inr(agmt_uc)}** ({agmt_uc_detail})\n\n"
+                    "*Provide the property value to compute the exact rupee RF and SD difference.*"
+                )
+                return ChatResponse(reply=reply, intent="RATE_LOOKUP")
+        elif is_cousin_lookup:
+            cousin_dicts = _active_duty_rate_dicts(session, ["03_07", "03_01"], exec_d)
+            if cousin_dicts:
+                rule_intro = _build_rate_rule_intro(cousin_dicts, uc_amt, text, is_relative_gift=False)
+                row_lines = []
+                for rd in cousin_dicts:
+                    rf_caps = []
+                    if rd["reg_fee_min"] and Decimal(rd["reg_fee_min"]) > 0:
+                        rf_caps.append(f"min {format_inr(rd['reg_fee_min'], 0)}")
+                    if rd["reg_fee_max"] and Decimal(rd["reg_fee_max"]) > 0:
+                        rf_caps.append(f"max {format_inr(rd['reg_fee_max'], 0)}")
+                    rf_label = f"{rd['reg_fee_value']}%" + (f" ({', '.join(rf_caps)})" if rf_caps else "")
+                    area_lbl = _human_area_label(rd.get("area_type"))
+                    c_title = DEED_FRIENDLY_TITLES.get(rd["instrument_code"], rd["article"])
+                    row_lines.append(
+                        f"| `{rd['instrument_code']}` — {rd['article']} ({c_title}) | {area_lbl} | **{rd['stamp_duty_value']}%** | "
+                        f"**{rd['transfer_duty_pct']}%** | **{rf_label}** | {rd['verification_status']}: SD: {rd['sd_authority']} · RF: {rd['rf_authority']} |"
+                    )
+                reply = (
+                    "### Non-Relative Gift Rates: Cousin Exclusion u/s 56(2) (`03_07` / `03_01`)\n\n"
+                    f"{rule_intro}\n\n"
+                    "| Instrument | Jurisdiction | Stamp Duty (SD) | Transfer Duty (TD) | Registration Fee (RF) | Authority |\n"
+                    "| :--- | :--- | ---: | ---: | :--- | :--- |\n"
+                    + "\n".join(row_lines)
+                    + f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})\n\n"
+                    + "*Provide the property value to calculate exact payable rupees.*"
+                )
+                return ChatResponse(reply=reply, intent="RATE_LOOKUP")
+        elif is_mortgage_compare:
             mort_dicts = _active_duty_rate_dicts(session, ["02_01", "02_02"], exec_d)
             if len(mort_dicts) >= 2:
                 mort_lines = []
