@@ -26,21 +26,31 @@ from backend.app.core.config import (
 from backend.app.db.models import DutyRate
 from backend.app.engine.chatbot_orchestrator import (
     ChatResponse,
+    DEED_FRIENDLY_TITLES,
     _FAMILY_REL_RE,
     _NON_RELATIVE_GIFT_RE,
     _SEC56_RELATIVE_RE,
     _active_duty_rate_dicts,
     _apply_followup_slot_carryover,
     _asks_rule_and_percentages,
+    _build_out_of_state_response,
     _build_rate_rule_intro,
+    _build_rate_summary_line,
     _clean_sro_note,
+    _detect_out_of_state_location,
     _detect_will_code,
+    _extract_ap_city_name,
     _filter_relative_gift_codes,
     _has_explicit_area_token,
     _human_area_label,
+    _is_dotd_dual_query,
+    _is_family_transfer_advisory,
+    _is_jurisdiction_clarification_question,
     _is_multi_deed_schedule_query,
+    _is_platform_overview_query,
     _is_standalone_user_charge_query,
     _mortgage_codes_for_message,
+    _promote_summary_first,
     _requested_fee_component,
     _sanitize_user_reply,
     _small_agri_bit_inputs,
@@ -146,14 +156,14 @@ Advisory platform using ONLY the supplied local evidence and deterministic tool 
 
 Rules:
 - Format like a modern minimalist legal advisory: concise direct prose, clean Markdown headings/bullets, ZERO emojis, ZERO robotic greetings or generic disclaimers ("Welcome to...", "CARD 2.0 Engine", "Prototype only"). Always format Indian Rupee amounts with Indian comma grouping (e.g. ₹1,20,00,000.00).
-- Begin every response with a sharp **1–2 line Direct Answer** (or clear **Yes/No Verdict** on eligibility/classification questions) above any details or table that explicitly addresses all sub-questions asked by the user. Read the question's polarity carefully (e.g. mutual vs unilateral action, all parties joining vs partial release, with vs without consideration) and follow what the retrieved statutory text establishes.
+- Open Line 1 directly with 1–2 crisp, natural conversational sentences directly answering every sub-question asked by the user in plain human English above any heading or table — do NOT prefix sentences with repetitive labels like "Direct Answer:" or "Direct Verdict:". Read the question's polarity carefully (e.g. mutual vs unilateral action, all parties joining vs partial release, with vs without consideration) and follow what the retrieved statutory text establishes.
 - Ground every statutory rule, date, percentage, cap, and case-law/circular citation strictly in the supplied `legal_sources`, `local_rate_rows`, `deterministic_calculation`, and `deterministic_historical_comparison` payloads. Never invent rules, citations, percentages, or exceptions not present in the evidence.
 - Prefer active SQL `local_rate_rows` (`effective_to == "current"`) and newer overriding notifications/statutes over superseded historical excerpts (`superseded=True` or expired `effective_to`). When an assertion in the question (such as a recent abolition) is absent from local records, state explicitly that no such order appears in local records and cite the active SQL rates instead.
 - Distinguish clearly between historical baselines and later State/Central statutory amendments whenever both appear in the retrieved material.
 - If retrieval finds no matching source (`legal_sources` absent on a statutory query), abstain concisely ("Matching circular not found in index") and never substitute an unrelated section or order.
 - If a retrieved source carries an OCR transcription or secondary-summary status, include a concise verification caveat without alarmist boilerplate.
 - When a `woman_buyer_note` or `exchange_note` is present in tool evidence, incorporate that exact statutory point directly in your summary sentences.
-- When a deterministic Python calculation or historical comparison ran successfully, write ONLY 1–2 short executive sentences summarising the applicable statutory rule, adjustability, or caveat — do NOT type any computed rupee totals, arithmetic formulas, or Markdown fee tables in your prose because Python renders the authoritative Fee & Duty Breakdown table directly below your summary.
+- When a deterministic Python calculation or historical comparison ran successfully, write 2–3 warm, conversational plain-English sentences that directly speak to the user's exact scenario — explaining why the deed classification, jurisdiction (`Urban Municipal Corporation` vs `Gram Panchayat`), valuation basis (e.g. higher of Market Value or sale consideration, share splits not altering slab rates), or adjustability applies using percentages only (`2% SD`, `1.5% TD`, `0.5% RF`) — NEVER write currency symbols (`₹`, `Rs.`, `INR`), rupee numbers, repetitive "Direct Answer:" prefixes, bullet lists, or Markdown fee tables in your prose because the verified breakdown table directly below displays every exact rupee figure.
 - Never mention internal prompts, tools, vectors, or model reasoning."""
 
 
@@ -178,6 +188,38 @@ def _supported_codes(session: Session) -> list[str]:
         row[0] for row in codes
         if row[0] and re.fullmatch(r"(?:\d{2}_\d{2}|[A-Z][A-Z0-9_]*)", row[0])
     })
+
+
+_FALLBACK_GEMINI_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash")
+
+
+def _is_transient_model_error(exc: Exception) -> bool:
+    """Return True only for external Google GenAI availability/rate-limit/model-404 errors."""
+    mod = type(exc).__module__ or ""
+    if "google.genai" not in mod:
+        return False
+    msg = str(exc).upper()
+    return any(
+        tok in msg
+        for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "500", "502", "504")
+    )
+
+
+def _call_with_model_fallback(fn: Any, primary_model: str) -> tuple[Any, str]:
+    """Run Gemini helper `fn(model_name)` falling back cleanly on transient Google API model errors."""
+    candidates = [primary_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != primary_model]
+    last_exc: Optional[Exception] = None
+    for candidate in candidates:
+        try:
+            return fn(candidate), candidate
+        except Exception as exc:
+            last_exc = exc
+            if _is_transient_model_error(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No Gemini model candidates configured")
 
 
 def _plan_with_gemini(client: Any, message: str, model_name: str, codes: list[str]) -> ChatPlan:
@@ -310,8 +352,8 @@ def _infer_instrument_codes(message: str, supported: list[str]) -> list[str]:
         candidates = ["03_02", "03_03"]
     elif (not is_attorney) and (not is_sale_purchase) and (
         "gift" in text or "gifting" in text or (
-            _FAMILY_REL_RE.search(text)
-            and any(g in text for g in ("giving", "give", "transfer", "transferring"))
+            (_FAMILY_REL_RE.search(text) or bool(re.search(r"\bkids?\b", text)))
+            and any(g in text for g in ("giving", "give", "transfer", "transferring", "register", "registering"))
         )
     ):
         if parse_rupee_amount(message) > Decimal("0") and _FAMILY_REL_RE.search(text) and "56(2)" not in text:
@@ -460,8 +502,12 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         and not any(c in text for c in ("compare", "vs now", "vs today", "vs current", "delta"))
     )
 
+    if _is_dotd_dual_query(message):
+        updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
+        return plan.model_copy(update=updates)
+
     if _is_small_bits_query:
-        if _small_agri_bit_inputs(message) is not None:
+        if _small_agri_bit_inputs(message) is not None or re.search(r"\bconvert\b", text):
             updates["intent"] = "LOCAL_TOOL"
             updates["include_rates"] = False
             updates["instrument_codes"] = []
@@ -472,13 +518,20 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         updates["search_query"] = "small bits agricultural land MV1/34372/92 10 cents 4 guntas acre rate house site"
         return plan.model_copy(update=updates)
 
-    family_transfer_without_amount = (
-        any(term in text for term in ("give", "giving", "transfer", "settle", "gift"))
-        and bool(_FAMILY_REL_RE.search(text))
-        and any(term in text for term in ("how much", "which is cheaper", "what is cheaper", "options"))
-        and parse_rupee_amount(message) == Decimal("0")
+    if _is_family_transfer_advisory(message):
+        updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
+        return plan.model_copy(update=updates)
+
+    _is_compound_legal = (
+        ("11-month" in text or "11 month" in text or "17(1)(d)" in text) and "cancel" in text
+    ) or (
+        any(k in text for k in ("aadhaar", "aadhar")) and any(k in text for k in ("challan", "refund"))
+    ) or (
+        any(w in text for w in ("woman", "women", "female", "lady")) and ("22-a" in text or "22a" in text or "prohibited" in text) and amt == Decimal("0")
+    ) or (
+        ("22-a" in text or "22a" in text or "prohibited list" in text) and any(k in text for k in ("how do i check", "how to check"))
     )
-    if family_transfer_without_amount:
+    if _is_compound_legal:
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
         return plan.model_copy(update=updates)
 
@@ -488,7 +541,8 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
 
     deterministic_local_markers = (
         ("marriage" in text and any(term in text for term in ("holiday", "outside office", "registration fee", "search")))
-        or "telangana" in text or "hyderabad" in text
+        or _detect_out_of_state_location(message) is not None
+        or _is_jurisdiction_clarification_question(text)
     )
     if deterministic_local_markers:
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
@@ -604,7 +658,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
 
     is_old_sale = "sale deed" in text and bool(re.search(r"\b(?:19|20)\d{2}\b", text))
     if is_old_sale and parse_rupee_amount(message) > 0 and any(int(y) < 2014 for y in re.findall(r"\b(?:19|20)\d{2}\b", text)):
-        area_explicit = any(term in text for term in ("corporation", "corp", "municipality", "panchayat", "rural", "cantonment", "vijayawada", "vizag", "visakhapatnam", "guntur", "tirupati"))
+        area_explicit = _has_explicit_area_token(text)
         type_explicit = any(term in text for term in ("flat", "apartment", "house", "plot", "land", "site"))
         if not area_explicit or not type_explicit:
             updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
@@ -665,9 +719,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         if lease_m is not None:
             updates["lease_months"] = lease_m
 
-    sheets = parse_sheet_count(message)
-    if sheets != 10:
-        updates["sheet_count"] = sheets
+    updates["sheet_count"] = parse_sheet_count(message)
 
     amt = parse_rupee_amount(message)
     consid_val, mv_val = parse_consideration_and_mv(message)
@@ -681,6 +733,8 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
         updates["consideration_value_rupees"] = str(consid_val)
         updates["market_value_rupees"] = str(mv_val)
         updates["amount_rupees"] = str(max(consid_val, mv_val))
+    elif consid_val > 0 or mv_val > 0:
+        updates["amount_rupees"] = str(max(consid_val, mv_val, amt))
     elif amt > Decimal("0") and _as_decimal(plan.amount_rupees) is None:
         updates["amount_rupees"] = str(amt)
 
@@ -688,7 +742,7 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
     candidate_plan = plan.model_copy(update=updates) if updates else plan
     resolved_codes = _fallback_codes(candidate_plan, message, supported)
 
-    if is_multi_schedule:
+    if is_multi_schedule or _is_platform_overview_query(text) or _is_jurisdiction_clarification_question(text) or _detect_out_of_state_location(message) is not None:
         updates["intent"] = "LOCAL_TOOL"
         updates["include_rates"] = False
     elif _wants_rates_only(message) and resolved_codes:
@@ -1298,8 +1352,10 @@ def _make_local_rate_evidence(session: Session, plan: ChatPlan, message: str, su
             rate_block += f"\n\n**CARD User Charges:** **{format_inr(uc_amt)}** ({uc_detail})"
         if _asks_rule_and_percentages(message):
             intro = _build_rate_rule_intro(rows, uc_amt, message)
-            if intro:
-                rate_block = f"{intro}\n\n{rate_block}"
+        else:
+            intro = _build_rate_summary_line(rows, dates, uc_amt, uc_detail)
+        if intro:
+            rate_block = f"{intro}\n\n{rate_block}"
     return rows, rate_block
 
 
@@ -1323,8 +1379,17 @@ def run_gemini_chat(
     if IS_PRODUCTION:
         return process_chat_message(session, message, session_id=session_id)
 
+    out_loc = _detect_out_of_state_location(message)
+    if out_loc is not None:
+        out_resp = _build_out_of_state_response(out_loc)
+        if out_resp.reply:
+            out_resp.reply = _promote_summary_first(_sanitize_user_reply(out_resp.reply))
+        return out_resp
+
     followup_res = _apply_followup_slot_carryover(session, message, message.lower(), session_id)
     if followup_res is not None:
+        if followup_res.reply:
+            followup_res.reply = _promote_summary_first(_sanitize_user_reply(followup_res.reply))
         return followup_res
 
     client = get_gemini_client()
@@ -1339,7 +1404,10 @@ def run_gemini_chat(
     target_model = model_name or os.getenv("GEMINI_MODEL") or GEMINI_MODEL
     supported = _supported_codes(session)
     try:
-        plan = _plan_with_gemini(client, message, target_model, supported)
+        plan, target_model = _call_with_model_fallback(
+            lambda m: _plan_with_gemini(client, message, m, supported),
+            target_model,
+        )
         plan = _normalize_plan_from_message(plan, message, supported)
     except Exception:
         # If planning fails, retain the deterministic local-only fallback and say so.
@@ -1399,15 +1467,21 @@ def run_gemini_chat(
         slip = None
     elif plan.intent in ("LOCAL_TOOL", "GENERAL"):
         local_tool_result = process_chat_message(session, message, session_id=session_id)
-        targeted_local_legal = any(term in message.lower() for term in (
-            "family settlement", "give this land", "give my land", "transfer to my mother",
-            "transfer to my father", "transfer to my son", "transfer to my daughter",
-            "transfer to my wife", "marriage",
-            "telangana", "hyderabad",
-            "sale deed executed in 2007",
-            "partition deed", "sale deed 20 lakhs executed in 2007", "stamp duty for",
-            "lease", "rent agreement", "rental agreement", "user charge", "scanning charge", "extra sheet",
-        )) or bool(re.search(r"\b(?:poa|gpa|spa)\b|power[\s-]+of[\s-]+attorney", message.lower()))
+        targeted_local_legal = (
+            any(term in message.lower() for term in (
+                "family settlement", "give this land", "give my land", "transfer to my mother",
+                "transfer to my father", "transfer to my son", "transfer to my daughter",
+                "transfer to my wife", "marriage",
+                "telangana", "hyderabad",
+                "sale deed executed in 2007",
+                "partition deed", "sale deed 20 lakhs executed in 2007", "stamp duty for",
+                "lease", "rent agreement", "rental agreement", "user charge", "scanning charge", "extra sheet",
+                "11-month", "11 month", "17(1)(d)", "aadhaar", "aadhar", "challan", "22-a", "22a", "how do i check",
+            ))
+            or bool(re.search(r"\b(?:poa|gpa|spa)\b|power[\s-]+of[\s-]+attorney", message.lower()))
+            or _is_family_transfer_advisory(message)
+            or (bool(re.search(r"\bconvert\b", message.lower())) and any(k in message.lower() for k in ("small bit", "small bits", "34372", "acre rate", "house site", "house-site")))
+        )
         if local_tool_result.intent in (
             "STRUCTURE_VALUE", "AREA_CONVERT", "DELAY_FINE", "PROHIBITED_CHECK",
             "DEED_SCHEDULE", "CALCULATION_OK", "CALCULATION_REFUSED", "GREETING", "USER_CHARGES",
@@ -1444,7 +1518,7 @@ def run_gemini_chat(
 
     if plan.intent == "LEGAL_QUERY" and not sources:
         reply = (
-            "Matching circular not found in index, so I can't verify this answer from local statutory records. "
+            "**Direct Answer:** Matching circular not found in index, so I can't verify this answer from local statutory records. "
             "No legal conclusion has been inferred."
         )
         if rate_block:
@@ -1452,7 +1526,7 @@ def run_gemini_chat(
         return ChatResponse(reply=reply, intent="LEGAL_NOT_FOUND")
     if plan.intent == "RATE_LOOKUP" and not rate_rows:
         return ChatResponse(
-            reply="No matching local rate rows were found for that instrument/date. I won't infer a rate.",
+            reply="**Direct Answer:** No matching local rate rows were found for that instrument and date, so I won't infer or guess a rate.",
             intent="RATE_NOT_FOUND",
         )
     if plan.intent == "RATE_LOOKUP" and _wants_rates_only(message):
@@ -1481,7 +1555,10 @@ def run_gemini_chat(
         }
 
     try:
-        answer = _synthesize(client, target_model, message, plan, synth_evidence)
+        answer, target_model = _call_with_model_fallback(
+            lambda m: _synthesize(client, m, message, plan, synth_evidence),
+            target_model,
+        )
     except Exception:
         answer = ""
 
@@ -1496,6 +1573,8 @@ def run_gemini_chat(
             r"(?:₹|rs\.?|inr|\n\s*\||(?:^|\n)\s*[-*]\s+.*?\d)", answer, re.IGNORECASE
         ):
             answer = ""
+        elif has_ok_calc and format_inr(calculation["total_payable"]) not in answer:
+            answer = f"{answer.rstrip()} Your **total statutory payable** is **{format_inr(calculation['total_payable'])}** (item-wise breakdown below)."
     elif calculation is None and comparison is None and answer:
         # Strictly forbid ungrounded LLM-generated Fee & Duty calculation tables (even if rate_rows exists)
         if re.search(r"###\s*Fee\s*(?:&|/|and)\s*Duty\s*Breakdown", answer, re.IGNORECASE) or (
@@ -1530,13 +1609,33 @@ def run_gemini_chat(
                 comp_lead = f"**CARD User Charges** are **{format_inr(calculation['user_charge'])}** (`{calculation['user_charge_detail']}`), and "
             else:
                 comp_lead = ""
+            deed_label = DEED_FRIENDLY_TITLES.get(calculation["instrument_code"], calculation["instrument_code"])
+            area_label = _human_area_label(calculation.get("area_type"))
+            basis_labels = {
+                "MAX_MV_CONSID": "whichever is higher between Market Value and Sale Consideration",
+                "MARKET_VALUE": "the property's Market Value",
+                "CONSIDERATION": "the declared Consideration Value",
+                "LOAN_AMOUNT": "the secured Loan Amount",
+            }
+            basis_human = basis_labels.get(str(calculation.get("calc_basis_used") or ""), str(calculation.get("calc_basis_used") or "assessed value"))
+            td_rate_disp = calculation.get("transfer_duty_rate") or "0%"
             answer = (
-                f"**Direct Answer:** For `{calculation['instrument_code']}` "
-                f"(`{calculation['area_type']}`, `{calculation['execution_date']}`), {comp_lead}**total statutory payable** is "
-                f"**{format_inr(calculation['total_payable'])}** (Stamp Duty **{calculation['stamp_duty_rate']}**, {adj_text})."
+                f"**Direct Answer:** For **{deed_label}** (`{calculation['instrument_code']}`) in **{area_label}**, "
+                f"AP registration charges are computed on {basis_human} (**{format_inr(calculation['chargeable_value'])}**) as of `{calculation['execution_date']}` — "
+                f"{comp_lead}your **total statutory payable** is **{format_inr(calculation['total_payable'])}** "
+                f"(Stamp Duty **{calculation['stamp_duty_rate']}**, Transfer Duty **{td_rate_disp}**, Registration Fee **{calculation['registration_fee_rate']}**, "
+                f"CARD User Charges **{format_inr(calculation['user_charge'])}**, {adj_text})."
             )
         elif comparison:
-            answer = "**Direct Answer:** Historical and current statutory duty comparison from local CARD schedules is shown below."
+            old_c, new_c = comparison["historical"], comparison["comparison"]
+            if old_c.get("status") == "OK" and new_c.get("status") == "OK":
+                answer = (
+                    f"**Direct Answer:** Total statutory payable changed from **{format_inr(old_c.get('total_payable', 0))}** "
+                    f"(`{old_c.get('date')}`) to **{format_inr(new_c.get('total_payable', 0))}** (`{new_c.get('date')}`), "
+                    f"a net audit variance of **{format_inr(comparison['delta_total'])}**."
+                )
+            else:
+                answer = "**Direct Answer:** Historical and current statutory duty comparison from local CARD schedules is shown below."
         elif sources:
             fallback_local = process_chat_message(session, message, session_id=session_id) if local_tool_result is None else None
             if fallback_local and fallback_local.intent not in ("LEGAL_NOT_FOUND", "UNKNOWN", "AREA_CONVERT") and fallback_local.reply:
@@ -1548,14 +1647,15 @@ def run_gemini_chat(
                     f"(`{top.authority_citation}`): {_clean_sro_note(top)}"
                 )
         else:
-            answer = "**Direct Answer:** Here are the verified Andhra Pradesh IGRS statutory rate records and details."
+            answer = "**Direct Answer:** Here are the verified Andhra Pradesh Registration & Stamps statutory details for your query."
     if calculation and calculation.get("status") == "OK":
         save_session_slots(session_id, {
             "instrument_code": calculation["instrument_code"],
             "deed_alias": calculation["instrument_code"],
             "area_type": calculation["area_type"],
+            "city_name": _extract_ap_city_name(message),
             "execution_date": calculation["execution_date"],
-            "sheet_count": max(1, min(plan.sheet_count, 500)),
+            "sheet_count": parse_sheet_count(message),
             "consideration_value": str(_as_decimal(plan.consideration_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
             "market_value": str(_as_decimal(plan.market_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
             "property_subtype": plan.property_subtype or "ALL",
@@ -1564,6 +1664,19 @@ def run_gemini_chat(
             answer = f"**Note:** {calculation['woman_buyer_note']}\n\n{answer}"
         if calculation.get("exchange_note") and "article 27" not in answer.lower():
             answer = f"{calculation['exchange_note']}\n\n{answer}"
+        if (
+            calculation["instrument_code"] in {"03_05", "03_06"}
+            and "gift" not in message.lower()
+            and Decimal(str(calculation.get("transfer_duty") or "0")) > Decimal("0")
+            and "family settlement" not in answer.lower()
+        ):
+            td_saved = Decimal(str(calculation["transfer_duty"]))
+            tot_val = Decimal(str(calculation["total_payable"]))
+            answer = (
+                f"{answer}\n\n**Counter Tip:** Calculated above as a **Relative Gift (`{calculation['instrument_code']}`, Art. 29)**. "
+                f"Executing this instead as a **Family Settlement (`03_02`, Art. 49-A(a))** carries **0% Transfer Duty**, saving **{format_inr(td_saved)}** "
+                f"(total payable **{format_inr(tot_val - td_saved)}**)."
+            )
     exact_blocks = [block for block in (
         _format_calculation(calculation),
         _format_historical(comparison),
@@ -1581,7 +1694,7 @@ def run_gemini_chat(
 
     response_sources = [source.model_dump() for source in sources] or None
     return ChatResponse(
-        reply=_sanitize_user_reply(answer),
+        reply=_promote_summary_first(_sanitize_user_reply(answer)),
         intent=local_intent,
         card_slip=slip,
         audit_comparison=(local_tool_result.audit_comparison if local_tool_result else None),

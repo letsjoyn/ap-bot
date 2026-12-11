@@ -27,8 +27,8 @@ def test_health_check(client):
 def test_frontend_mounted(client):
     res = client.get("/")
     assert res.status_code == 200
-    assert "DM Sans" in res.text
-    assert "Instrument Serif" in res.text
+    assert "SF Compact" in res.text
+    assert "Inter" in res.text
     assert "Registration &amp; Stamps" in res.text
     assert 'src="/emblem-of-andhra-pradesh.svg"' in res.text
     logo = client.get("/emblem-of-andhra-pradesh.svg")

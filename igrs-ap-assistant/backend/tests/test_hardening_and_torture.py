@@ -747,5 +747,297 @@ def test_five_routing_edge_cases_will_mortgage_nonrel_gift_broad_pct_and_uc_guar
         assert "01_01" in cb_orch.reply and "5.0000%" in cb_orch.reply and "₹500.00" in cb_orch.reply
 
 
+def test_15_demo_prompts_and_compound_advisory_fixes(session, monkeypatch):
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL", sheet_count=1))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "Executive summary.")
+
+    # 1. Family site registration without rupee amount routes to 03_02/03_05/03_06 + process (never 01_01 sale)
+    for runner, sid in ((process_chat_message, "demo15_o"), (run_gemini_chat, "demo15_g")):
+        clear_session_slots(sid)
+        r1 = runner(
+            session,
+            "I want to register my site for my 2 kids, one daughter and one son, what are the charges and the process?",
+            session_id=sid,
+        )
+        assert r1.intent == "LEGAL_QUERY"
+        assert "03_02" in r1.reply and "03_05" in r1.reply and "03_06" in r1.reply
+        assert "01_01" not in r1.reply
+        assert "Step-by-Step AP Registration Process" in r1.reply
+
+        # 2 & 3. Anantapur gift 28L -> 03_06 (₹1,08,500) + carryover GP -> 03_05 (₹80,500, 10 sheets NOT 1 sheet)
+        r2 = runner(
+            session,
+            "My site is located in Anantapur, total value is 28 lakhs and I want to give 60 percent to son and 40 percent to daughter, what are the stamp charges as per AP govt?",
+            session_id=sid,
+        )
+        assert r2.intent == "CALCULATION_OK"
+        assert r2.card_slip["instrument_code"] == "03_06"
+        assert Decimal(str(r2.card_slip["total_payable"])) == Decimal("108500")
+        assert "03_02" in r2.reply  # Counter tip for Family Settlement savings
+
+        r3 = runner(session, "gram panchayat", session_id=sid)
+        assert r3.intent == "CALCULATION_OK"
+        assert r3.card_slip["instrument_code"] == "03_05"
+        assert Decimal(str(r3.card_slip["total_payable"])) == Decimal("80500")
+        assert "10 sheets" in r3.reply and "1 sheet" not in r3.reply
+
+        # 4. Tenglish prefix consideration ("22 lakh consideration") vs MV 25L picks 25L (₹1,88,000) on both engines
+        r4 = runner(
+            session,
+            "22 lakh consideration but MV 25 lakh undi guntur urban lo, sale deed total charges entha?",
+            session_id=sid,
+        )
+        assert r4.intent == "CALCULATION_OK"
+        assert Decimal(str(r4.card_slip["chargeable_value"])) == Decimal("2500000")
+        assert Decimal(str(r4.card_slip["total_payable"])) == Decimal("188000")
+
+        # 7. Dual DOTD loan creation + release returns both 02_08 (₹30,100) and 05_05 (₹1,501)
+        r7 = runner(
+            session,
+            "What are the stamp duty and registration fee for a bank home loan Deposit of Title Deeds of 50 lakhs, and what are the charges for DOTD release?",
+            session_id=sid,
+        )
+        assert r7.intent == "CALCULATION_OK"
+        assert "30,100" in r7.reply and "1,501" in r7.reply
+
+        # 8. Hyphenated 5-year commercial lease parses 60 months & exempts refundable deposit
+        r8 = runner(
+            session,
+            "Calculate stamp duty and registration fee for a 5-year commercial shop lease in Tirupati with monthly rent of ₹40,000 and a purely refundable security deposit of ₹2,00,000",
+            session_id=sid,
+        )
+        assert r8.intent == "CALCULATION_OK"
+        assert Decimal(str(r8.card_slip["total_payable"])) == Decimal("5380")
+
+        # 9. Pre-2014 GP lookup without flat/plot gives exact GP Plot (₹2,09,155) & Flat (₹1,65,155) alternatives
+        r9 = runner(
+            session,
+            "What were the sale deed charges in a gram panchayat on 10 June 2008 for 22 lakhs and 22 pages?",
+            session_id=sid,
+        )
+        assert r9.intent == "NEED_CLARIFICATION"
+        assert "2,09,155" in r9.reply and "1,65,155" in r9.reply
+
+        # 10. Delay fine with sale deed value ("20 lakhs") derives 1% RF (₹20,000) -> 5x penalty ₹1,00,000 (not ₹1 Crore!)
+        r10 = runner(
+            session,
+            "A sale deed of 20 lakhs was executed 6 months ago and is presented for registration today. What is the delay penalty and who has condonation power?",
+            session_id=sid,
+        )
+        assert r10.intent == "DELAY_FINE"
+        assert Decimal(str(r10.fine_data["proper_rf"])) == Decimal("20000")
+        assert Decimal(str(r10.fine_data["fine_amount"])) == Decimal("100000")
+
+        # 11-14. Compound dual prompts answer BOTH halves with a numbered summary
+        r11 = runner(
+            session,
+            "Convert 8 cents into square yards and square feet, and tell me whether an 8-cent agricultural land sale is valued at acre rate or house-site sq. yard rate in AP.",
+            session_id=sid,
+        )
+        assert r11.intent == "LEGAL_QUERY"
+        assert "387.20" in r11.reply and "MV1/34372/92" in r11.reply
+
+        r12 = runner(
+            session,
+            "Is there any stamp duty discount for women buyers in AP, and how do I check if a survey number is under Section 22-A prohibited list?",
+            session_id=sid,
+        )
+        assert r12.intent == "LEGAL_QUERY"
+        assert "No gender-based Stamp Duty concession" in r12.reply and "registration.ap.gov.in" in r12.reply
+
+        r13 = runner(
+            session,
+            "Is an 11-month residential lease compulsorily registrable in AP, and can a seller unilaterally cancel a registered sale deed?",
+            session_id=sid,
+        )
+        assert r13.intent == "LEGAL_QUERY"
+        assert "17(1)(d)" in r13.reply and "26(i)(k)" in r13.reply
+
+        r14 = runner(
+            session,
+            "Should Aadhaar numbers be scanned into the permanent registration record, and what is the deduction if an unused e-challan is refunded?",
+            session_id=sid,
+        )
+        assert r14.intent == "LEGAL_QUERY"
+        assert "G1/8686/2015" in r14.reply and "Rule 185" in r14.reply and "10%" in r14.reply
+
+
+def test_universal_summary_first_and_gemini_503_model_fallback(session, monkeypatch):
+    """Every prompt starts on Line 1 with a conversational summary above tables/headings, and Gemini retries 503s."""
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    # 1. Universal Line-1 summary-first across all core deterministic intents
+    prompts = [
+        "hello",
+        "sale deed 25 lakhs guntur urban",
+        "Sale deed percentages in Guntur",
+        "What are the percentages for mortgage without possession vs mortgage with possession?",
+        "document executed on 1 jan 2026 and presented on 15 june 2026, registration fee is 10000. how much delay fine?",
+        "commercial lease for 5 years at 40k monthly rent",
+        "lease deed estimate",
+        "partition deed charges",
+        "convert 5 cents to sq yards",
+        "difference between rule 61 and rule 71 enquiry",
+        "check survey 99999 in mangalagiri",
+        "user charges for 15 pages",
+        "stamp duty in hyderabad telangana",
+        "Tell 10 deeds percentages",
+    ]
+    for prompt in prompts:
+        res = process_chat_message(session, prompt)
+        first_line = res.reply.lstrip().splitlines()[0]
+        assert not first_line.startswith("### "), f"{prompt!r} started with heading: {first_line!r}"
+        assert not first_line.startswith("|"), f"{prompt!r} started with table: {first_line!r}"
+        if prompt == "hello":
+            assert first_line.startswith("Hi! Welcome to **AP Registration & Stamps Advisory**")
+        else:
+            assert any(
+                first_line.startswith(prefix)
+                for prefix in ("**Direct Answer", "**Direct Verdict", "**Note:", "> **Note:", "Exchange")
+            ), f"{prompt!r} lacked summary on Line 1: {first_line!r}"
+        if "\n|" in res.reply:
+            assert res.reply.index("Direct Answer") < res.reply.index("\n|"), f"{prompt!r} table preceded summary"
+
+    # 1b. Platform overview questions explain how the system works instead of returning generic Hi greeting
+    for overview_q in ("what is this website about", "how does this website work", "how it works"):
+        ov = process_chat_message(session, overview_q)
+        assert "Zero-LLM-Math Duty Engine" in ov.reply and "Hybrid Legal RAG" in ov.reply
+        g_ov = run_gemini_chat(session, overview_q)
+        assert "Zero-LLM-Math Duty Engine" in g_ov.reply and "Hybrid Legal RAG" in g_ov.reply
+
+    # 2. Gemini RATE_LOOKUP also puts SQL-grounded Direct Answer above Applicable rates table
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="HISTORICAL_COMPARISON"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: pytest.fail("rate-only must stay deterministic"))
+    r_rate = run_gemini_chat(session, "Sale deed rates in Visakhapatnam Corporation on 10-03-2009 vs today: SD, TD, RF?")
+    assert r_rate.intent == "RATE_LOOKUP"
+    assert r_rate.reply.lstrip().startswith("**Direct Answer:**")
+    assert r_rate.reply.index("**Direct Answer:**") < r_rate.reply.index("### Applicable rates")
+
+    # 3. Simulated google.genai 503 UNAVAILABLE triggers fallback to gemini-3.1-flash-lite
+    FakeServerError = type("ServerError", (Exception,), {"__module__": "google.genai.errors"})
+    seen_plan_models: list[str] = []
+    seen_synth_models: list[str] = []
+
+    def flaky_plan(client, message, model_name, codes):
+        seen_plan_models.append(model_name)
+        if model_name == "gemini-3.5-flash-lite":
+            raise FakeServerError("503 UNAVAILABLE. This model is currently experiencing high demand.")
+        return ChatPlan(intent="LEGAL_QUERY", search_query="cancellation registered sale deed Rule 26")
+
+    def flaky_synth(client, model_name, message, plan, evidence):
+        seen_synth_models.append(model_name)
+        return "### Summary Heading\n\n**Direct Answer:** A registered sale deed cannot be cancelled unilaterally under AP Rule 26(i)(k).\n\n- Both executant and claimant must join."
+
+    monkeypatch.setattr(agent, "_plan_with_gemini", flaky_plan)
+    monkeypatch.setattr(agent, "_synthesize", flaky_synth)
+    res_503 = run_gemini_chat(
+        session,
+        "Can a seller unilaterally cancel a registered sale deed under Rule 26(i)(k)?",
+        model_name="gemini-3.5-flash-lite",
+    )
+    assert seen_plan_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert seen_synth_models == ["gemini-3.1-flash-lite"]
+    assert res_503.reply.lstrip().startswith("**Direct Answer:**")
+
+    # 4. Non-Google local RuntimeError does NOT retry other models and keeps readable human summary fallback
+    seen_non_google: list[str] = []
+
+    def bad_synth(client, model_name, message, plan, evidence):
+        seen_non_google.append(model_name)
+        raise RuntimeError("empty")
+
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="CALCULATION", instrument_codes=["01_01"], jurisdiction="MUNICIPAL_CORP", amount_rupees="2500000"))
+    monkeypatch.setattr(agent, "_synthesize", bad_synth)
+    res_rt = run_gemini_chat(session, "Sale deed 25 lakhs Guntur Urban", model_name="gemini-3.5-flash-lite")
+    assert seen_non_google == ["gemini-3.5-flash-lite"]
+    assert res_rt.intent == "CALCULATION_OK"
+    assert res_rt.reply.lstrip().startswith("**Direct Answer:** For **Sale of Immovable Property** (`01_01`)")
+
+    # 5. Multi-turn carryover via run_gemini_chat MUST also start on Line 1 with Direct Answer above headings
+    sid_gemini_carry = "summary_first_carry_1"
+    turn_gift = run_gemini_chat(
+        session,
+        "My site is located in Anantapur, total value is 28 lakhs and I want to give 60 percent to son and 40 percent to daughter, what are the stamp charges as per AP govt?",
+        session_id=sid_gemini_carry,
+    )
+    assert turn_gift.intent == "CALCULATION_OK"
+    assert turn_gift.reply.lstrip().splitlines()[0].startswith(("**Direct Answer", "**Note:", "Counter"))
+    turn_gp = run_gemini_chat(session, "gram panchayat", session_id=sid_gemini_carry)
+    assert turn_gp.intent == "CALCULATION_OK"
+    assert turn_gp.reply.lstrip().startswith("**Direct Answer:**")
+    assert turn_gp.reply.index("**Direct Answer:**") < turn_gp.reply.index("### Updated Calculation:")
+
+
+def test_jurisdiction_clarification_out_of_state_priority_and_ap_city_followup(session, monkeypatch):
+    """Verify jurisdiction questions don't override slots, out-of-state stops before carryover, and 1-word AP cities recalculate."""
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    for idx, runner in enumerate((process_chat_message, run_gemini_chat)):
+        sid = f"carry_3bugs_{idx}"
+        if runner is run_gemini_chat:
+            monkeypatch.setattr(
+                agent,
+                "_plan_with_gemini",
+                lambda *args: ChatPlan(
+                    intent="CALCULATION",
+                    instrument_codes=["03_06"],
+                    jurisdiction="MUNICIPAL_CORP",
+                    amount_rupees="2800000",
+                ),
+            )
+
+        # Turn 1: Anantapur ₹28L relative gift -> 03_06 (₹1,08,500.00)
+        t1 = runner(
+            session,
+            "My site is located in Anantapur, total value is 28 lakhs and I want to give 60 percent to son and 40 percent to daughter, what are the stamp charges as per AP govt?",
+            session_id=sid,
+        )
+        assert t1.intent == "CALCULATION_OK"
+        assert t1.card_slip is not None
+        assert Decimal(str(t1.card_slip["total_payable"])) == Decimal("108500")
+
+        # Bug 1: Asking "is it municipality or gram panchayat" clarifies rules for Anantapur without emitting a slip or switching to GP
+        for q_clarify in ("is it municipality or gram panchayat", "municipality or panchayat?", "which jurisdiction applies"):
+            t2 = runner(session, q_clarify, session_id=sid)
+            assert t2.intent == "NEED_CLARIFICATION", q_clarify
+            assert t2.card_slip is None
+            assert "Anantapur" in t2.reply
+            assert "1.5%" in t2.reply and "0.5%" in t2.reply
+
+        # Switch explicitly to gram panchayat (03_05 -> ₹80,500), then ensure out-of-state still preserves AP memory
+        t_gp = runner(session, "gram panchayat", session_id=sid)
+        assert t_gp.intent == "CALCULATION_OK"
+        assert t_gp.card_slip["instrument_code"] == "03_05"
+        assert Decimal(str(t_gp.card_slip["total_payable"])) == Decimal("80500")
+
+        # Bug 2: "my site is hyderabd" (typo + "site" token) hits OUT_OF_SCOPE before carryover, no Check-Slip emitted
+        for out_q in ("my site is hyderabd", "warangal", "bengaluru", "chennai"):
+            t3 = runner(session, out_q, session_id=sid)
+            assert t3.intent == "OUT_OF_SCOPE", out_q
+            assert t3.card_slip is None
+
+        # Bug 3: One-word AP city spelling variants ("vishakapatnam", "vijayawada", "guntur", "tirupathi") recalculate 03_06 cleanly
+        for city_q in ("vishakapatnam", "visakhapatnam", "vijayawada", "guntur", "tirupathi", "anantapuramu"):
+            t4 = runner(session, city_q, session_id=sid)
+            assert t4.intent == "CALCULATION_OK", city_q
+            assert t4.card_slip is not None
+            assert t4.card_slip["instrument_code"] == "03_06"
+            assert t4.card_slip["area_type"] == "MUNICIPAL_CORP"
+            assert Decimal(str(t4.card_slip["total_payable"])) == Decimal("108500")
+
+
+
+
+
 
 
