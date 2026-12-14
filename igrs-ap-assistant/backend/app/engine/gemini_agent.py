@@ -40,7 +40,9 @@ from backend.app.engine.chatbot_orchestrator import (
     _clean_sro_note,
     _detect_out_of_state_location,
     _detect_will_code,
+    _explicit_deed_or_topic_mentioned,
     _extract_ap_city_name,
+    _extract_beneficiaries,
     _filter_relative_gift_codes,
     _has_explicit_area_token,
     _has_family_relative,
@@ -460,6 +462,22 @@ def _normalize_plan_from_message(plan: ChatPlan, message: str, supported: list[s
 
     if _is_standalone_user_charge_query(message, text):
         updates.update({"intent": "LOCAL_TOOL", "include_rates": False, "instrument_codes": []})
+        return plan.model_copy(update=updates)
+
+    if (
+        not _infer_instrument_codes(message, supported)
+        and parse_rupee_amount(message) == Decimal("0")
+        and parse_monthly_rent(message) == Decimal("0")
+        and parse_total_rent(message) == Decimal("0")
+        and _has_explicit_area_token(text)
+        and not _explicit_deed_or_topic_mentioned(text)
+    ):
+        updates.update({
+            "intent": "LEGAL_QUERY",
+            "include_rates": False,
+            "instrument_codes": [],
+            "search_query": message[:490],
+        })
         return plan.model_copy(update=updates)
 
     asks_adjustability = any(term in text for term in ("adjust", "adjustable", "credit", "set off", "set-off"))
@@ -1478,6 +1496,34 @@ def run_gemini_chat(
             slip = None
             local_intent = "RATE_LOOKUP"
         elif clarification:
+            p_code = next(
+                (v for v in plan.instrument_codes if re.fullmatch(r"(?:\d{2}_\d{2}|LEASE(?:_PERPETUAL)?)", v)),
+                None,
+            )
+            p_amt = _as_decimal(plan.amount_rupees) or parse_rupee_amount(message)
+            p_consid = _as_decimal(plan.consideration_value_rupees) or p_amt
+            p_mv = _as_decimal(plan.market_value_rupees) or p_amt
+            p_exec = date.today() if (message and not _has_explicit_user_date(message)) else (_as_date(plan.execution_date) or date.today())
+            if (
+                p_code
+                and p_code not in {"20_01", "20_02", "20_03"}
+                and max(p_amt, p_consid, p_mv) > Decimal("0")
+                and _canonical_area(plan.jurisdiction) is None
+            ):
+                save_session_slots(session_id, {
+                    "instrument_code": p_code,
+                    "deed_alias": p_code,
+                    "area_type": "ALL",
+                    "city_name": _extract_ap_city_name(message),
+                    "beneficiaries": _extract_beneficiaries(message),
+                    "execution_date": p_exec.isoformat(),
+                    "sheet_count": max(1, min(plan.sheet_count, 500)),
+                    "consideration_value": str(p_consid),
+                    "market_value": str(p_mv),
+                    "property_subtype": plan.property_subtype or "ALL",
+                    "has_active_calculation": False,
+                    "pending_clarification": "jurisdiction",
+                })
             return ChatResponse(reply=clarification, intent="NEED_CLARIFICATION")
         else:
             evidence["deterministic_calculation"] = calculation
@@ -1680,17 +1726,21 @@ def run_gemini_chat(
         else:
             answer = "**Direct Answer:** Here are the verified Andhra Pradesh Registration & Stamps statutory details for your query."
     if calculation and calculation.get("status") == "OK":
-        save_session_slots(session_id, {
-            "instrument_code": calculation["instrument_code"],
-            "deed_alias": calculation["instrument_code"],
-            "area_type": calculation["area_type"],
-            "city_name": _extract_ap_city_name(message),
-            "execution_date": calculation["execution_date"],
-            "sheet_count": parse_sheet_count(message),
-            "consideration_value": str(_as_decimal(plan.consideration_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
-            "market_value": str(_as_decimal(plan.market_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
-            "property_subtype": plan.property_subtype or "ALL",
-        })
+        if calculation["instrument_code"] not in {"20_01", "20_02", "20_03"} and Decimal(str(calculation.get("chargeable_value") or "0")) > Decimal("0"):
+            save_session_slots(session_id, {
+                "instrument_code": calculation["instrument_code"],
+                "deed_alias": calculation["instrument_code"],
+                "area_type": calculation["area_type"],
+                "city_name": _extract_ap_city_name(message),
+                "beneficiaries": _extract_beneficiaries(message),
+                "execution_date": calculation["execution_date"],
+                "sheet_count": parse_sheet_count(message),
+                "consideration_value": str(_as_decimal(plan.consideration_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
+                "market_value": str(_as_decimal(plan.market_value_rupees) or _as_decimal(plan.amount_rupees) or Decimal("0")),
+                "property_subtype": plan.property_subtype or "ALL",
+                "has_active_calculation": True,
+                "pending_clarification": None,
+            })
         if calculation.get("woman_buyer_note") and "no gender-based stamp duty concession" not in answer.lower():
             answer = f"**Note:** {calculation['woman_buyer_note']}\n\n{answer}"
         if calculation.get("exchange_note") and "article 27" not in answer.lower():

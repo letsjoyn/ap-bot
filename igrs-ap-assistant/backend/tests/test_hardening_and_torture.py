@@ -1091,6 +1091,107 @@ def test_cousin_exclusion_gpa_dual_and_sale_agmt_vs_agpa(session, monkeypatch):
         assert "01_02" in a_rates.reply and "01_11" in a_rates.reply
 
 
+def test_partial_slot_clarification_anantpur_typo_and_empty_will_carryover_guards(session, monkeypatch):
+    """Verify anantpur alias, partial slot saving before jurisdiction clarification, and zero/20_01 carryover guards."""
+    import backend.app.engine.gemini_agent as agent
+    from backend.app.engine.gemini_agent import ChatPlan, run_gemini_chat
+    from backend.app.engine.session_context import get_session_slots, save_session_slots
+
+    monkeypatch.setattr(agent, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+    monkeypatch.setattr(agent, "_synthesize", lambda *args: "")
+
+    for idx, runner in enumerate((process_chat_message, run_gemini_chat)):
+        # 1a. Misspelled "anantpur" resolves directly to Anantapur Municipal Corp (03_06 -> ₹1,08,500)
+        sid_typo = f"anantpur_typo_{idx}"
+        clear_session_slots(sid_typo)
+        r_typo = runner(
+            session,
+            "i have a site in anantpur worth 28 lakhs and i am giving 60 percent to my son and 40 percent to my daughter, what are the stamp charges?",
+            session_id=sid_typo,
+        )
+        assert r_typo.intent == "CALCULATION_OK"
+        assert r_typo.card_slip["instrument_code"] == "03_06"
+        assert Decimal(str(r_typo.card_slip["total_payable"])) == Decimal("108500")
+        assert get_session_slots(sid_typo)["city_name"] == "Anantapur"
+
+        # 1b. Missing jurisdiction (unmapped town / omitted area) saves partial slots BEFORE clarification
+        for p_idx, pend_q in enumerate((
+            "i have a site in bhimavaram worth 28 lakhs and i am giving 60 percent to my son and 40 percent to my daughter, what are the stamp charges?",
+            "a 28 lakh gift deed to my daughter",
+        )):
+            sid_pend = f"pend_clar_{idx}_{p_idx}"
+            clear_session_slots(sid_pend)
+            if runner is run_gemini_chat and p_idx == 0:
+                monkeypatch.setattr(
+                    agent,
+                    "_plan_with_gemini",
+                    lambda *args: ChatPlan(intent="CALCULATION", instrument_codes=["03_06"], amount_rupees="2800000"),
+                )
+            else:
+                monkeypatch.setattr(agent, "_plan_with_gemini", lambda *args: ChatPlan(intent="GENERAL"))
+
+            t_clar = runner(session, pend_q, session_id=sid_pend)
+            assert t_clar.intent == "NEED_CLARIFICATION"
+            assert t_clar.card_slip is None
+            saved = get_session_slots(sid_pend)
+            assert saved is not None
+            assert saved["instrument_code"] == "03_06"
+            assert Decimal(str(saved["market_value"])) == Decimal("2800000")
+            assert saved["pending_clarification"] == "jurisdiction"
+            assert "daughter" in saved["beneficiaries"]
+
+            t_muni = runner(session, "municipality", session_id=sid_pend)
+            assert t_muni.intent == "CALCULATION_OK"
+            assert t_muni.card_slip["instrument_code"] == "03_06"
+            assert Decimal(str(t_muni.card_slip["total_payable"])) == Decimal("108500")
+
+            t_gp = runner(session, "gram panchayat", session_id=sid_pend)
+            assert t_gp.intent == "CALCULATION_OK"
+            assert t_gp.card_slip["instrument_code"] == "03_05"
+            assert Decimal(str(t_gp.card_slip["total_payable"])) == Decimal("80500")
+
+        # 2. Never run carryover on empty session, ₹0.00 state, or prior 20_01 Will turn
+        monkeypatch.setattr(
+            agent,
+            "_plan_with_gemini",
+            lambda *args: ChatPlan(intent="CALCULATION", instrument_codes=["20_01"]),
+        )
+        for jur_q in ("municipality", "gram panchayat", "corporation"):
+            sid_empty = f"empty_guard_{idx}_{jur_q}"
+            clear_session_slots(sid_empty)
+            res_empty = runner(session, jur_q, session_id=sid_empty)
+            assert res_empty.intent != "CALCULATION_OK"
+            assert res_empty.card_slip is None
+            assert "20_01" not in res_empty.reply and "Will (Book 3)" not in res_empty.reply
+
+            # Even right after a Will query in the same session, standalone jurisdiction never triggers 20_01 carryover
+            sid_after_will = f"after_will_{idx}_{jur_q}"
+            clear_session_slots(sid_after_will)
+            w_turn = runner(session, "how much stamp duty and registration fee to register a will in ap?", session_id=sid_after_will)
+            assert w_turn.intent == "CALCULATION_OK"
+            res_post_will = runner(session, jur_q, session_id=sid_after_will)
+            assert res_post_will.intent != "CALCULATION_OK"
+            assert res_post_will.card_slip is None
+            assert "20_01" not in res_post_will.reply and "Will (Book 3)" not in res_post_will.reply
+
+            # Explicit stale 20_01 / ₹0.00 slots are also rejected cleanly
+            sid_zero = f"zero_guard_{idx}_{jur_q}"
+            save_session_slots(sid_zero, {
+                "instrument_code": "01_01",
+                "deed_alias": "01_01",
+                "area_type": "ALL",
+                "execution_date": date.today().isoformat(),
+                "consideration_value": "0",
+                "market_value": "0",
+                "has_active_calculation": True,
+            })
+            res_zero = runner(session, jur_q, session_id=sid_zero)
+            assert res_zero.intent != "CALCULATION_OK"
+            assert res_zero.card_slip is None
+
+
+
 
 
 

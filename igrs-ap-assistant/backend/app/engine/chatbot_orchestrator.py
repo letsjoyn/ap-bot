@@ -503,7 +503,9 @@ _AP_URBAN_CITY_ALIASES: dict[str, str] = {
     "cuddapah": "Kadapa",
     "anantapur": "Anantapur",
     "anantapuramu": "Anantapur",
+    "anantpur": "Anantapur",
     "ananthapur": "Anantapur",
+    "ananthpur": "Anantapur",
     "ananthapuram": "Anantapur",
     "eluru": "Eluru",
     "ongole": "Ongole",
@@ -1056,6 +1058,17 @@ def _is_cousin_gift_query(text: str) -> bool:
     return bool(_COUSIN_PHRASE_RE.search(t)) and any(
         k in t for k in ("gift", "gifting", "sd", "stamp duty", "56(2)", "percent", "percentage", "rate", "rates", "duty", "2%", "5%")
     )
+
+
+def _extract_beneficiaries(text: str) -> list[str]:
+    """Extract beneficiary/recipient relationship terms from a transfer prompt."""
+    cleaned = _strip_cousin_phrases(text)
+    matches = re.findall(
+        r"\b(?:son|daughter|wife|husband|spouse|father|nanna|mother|amma|brother|sister|grandson|granddaughter|kids?)\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    return list(dict.fromkeys(m.lower() for m in matches))
 
 
 def _is_gpa_dual_query(message: str) -> bool:
@@ -2106,6 +2119,21 @@ def _apply_followup_slot_carryover(
 
     if not slots or not slots.get("instrument_code"):
         return None
+    if str(slots.get("instrument_code") or "") in {"20_01", "20_02", "20_03"}:
+        return None
+    stored_consid = Decimal(str(slots.get("consideration_value") or "0"))
+    stored_mv = Decimal(str(slots.get("market_value") or "0"))
+    stored_loan = Decimal(str(slots.get("loan_amount") or "0"))
+    stored_rent = Decimal(str(slots.get("monthly_rent") or "0")) + Decimal(str(slots.get("total_rent") or "0"))
+    stored_shares = [Decimal(str(s)) for s in (slots.get("shares") or [])]
+    has_stored_amount = max(
+        stored_consid, stored_mv, stored_loan, stored_rent, *(stored_shares or [Decimal("0")])
+    ) > Decimal("0")
+    has_valid_prior_ctx = bool(slots.get("has_active_calculation", True)) or (
+        slots.get("pending_clarification") is not None
+    )
+    if not has_valid_prior_ctx:
+        return None
     if _explicit_deed_or_topic_mentioned(t_lower):
         return None
     if _small_agri_bit_inputs(text) is not None or _is_structure_valuation_query(t_lower):
@@ -2115,6 +2143,8 @@ def _apply_followup_slot_carryover(
     has_date = _has_explicit_user_date_token(text)
     new_amt = parse_rupee_amount(text)
     has_amt = new_amt > Decimal("0")
+    if not has_stored_amount and not has_amt:
+        return None
     has_area = _has_explicit_area_token(t_lower)
     new_subtype = (
         "FLAT_APARTMENT" if any(k in t_lower for k in ("flat", "apartment"))
@@ -2219,6 +2249,8 @@ def _apply_followup_slot_carryover(
         "consideration_value": str(consid),
         "market_value": str(mv),
         "property_subtype": subtype,
+        "has_active_calculation": True,
+        "pending_clarification": None,
     })
 
     adj_rows = ""
@@ -2609,6 +2641,22 @@ def _process_chat_message_impl(
     if not _has_explicit_area_token(t_lower):
         gift_missing.append("jurisdiction (Gram Panchayat or urban local body)")
     if gift_transfer_terms and gift_missing and gift_value > 0:
+        if recipient_known and not _has_explicit_area_token(t_lower):
+            pend_gift_code = "03_07" if bool(_NON_RELATIVE_GIFT_RE.search(t_lower)) else "03_06"
+            save_session_slots(session_id, {
+                "instrument_code": pend_gift_code,
+                "deed_alias": pend_gift_code,
+                "area_type": "ALL",
+                "city_name": _extract_ap_city_name(text),
+                "beneficiaries": _extract_beneficiaries(text),
+                "execution_date": str(clar_date),
+                "sheet_count": parse_sheet_count(text),
+                "consideration_value": str(gift_value),
+                "market_value": str(gift_value),
+                "property_subtype": "ALL",
+                "has_active_calculation": False,
+                "pending_clarification": "jurisdiction",
+            })
         r_rel_gp = _active_verified_rate("03_05", clar_date)
         r_rel_urb = _active_verified_rate("03_06", clar_date)
         r_other = _active_verified_rate("03_07", clar_date) or _active_verified_rate("03_01", clar_date)
@@ -3584,6 +3632,20 @@ def _process_chat_message_impl(
                         f"| Plot / Independent House (`NON_FLAT`) | {bd_plot.stamp_duty_rate} | {bd_plot.transfer_duty_rate} | {bd_plot.reg_fee_rate} | {format_inr(bd_plot.user_charge)} | **{format_inr(bd_plot.total_payable)}** |\n"
                         f"| Flat / Apartment (`FLAT_APARTMENT`) | {bd_flat.stamp_duty_rate} | {bd_flat.transfer_duty_rate} | {bd_flat.reg_fee_rate} | {format_inr(bd_flat.user_charge)} | **{format_inr(bd_flat.total_payable)}** |"
                     )
+            save_session_slots(session_id, {
+                "instrument_code": code,
+                "deed_alias": alias,
+                "area_type": area if has_historical_jurisdiction else "ALL",
+                "city_name": _extract_ap_city_name(text),
+                "beneficiaries": _extract_beneficiaries(text),
+                "execution_date": str(exec_d),
+                "sheet_count": sheet_count,
+                "consideration_value": str(consid_val),
+                "market_value": str(mv_val),
+                "property_subtype": "ALL",
+                "has_active_calculation": False,
+                "pending_clarification": "property_subtype" if has_historical_jurisdiction else "jurisdiction",
+            })
             return ChatResponse(
                 reply=(
                     f"**Direct Answer:** For a `{exec_d}` historical Sale Deed in `{_human_area_label(area) if has_historical_jurisdiction else 'unspecified jurisdiction'}`, "
@@ -3915,6 +3977,8 @@ def _process_chat_message_impl(
             "total_rent": str(lease_total_rent or Decimal("0")),
             "advance_amount": str(lease_advance),
             "advance_is_refundable": adv_refundable,
+            "has_active_calculation": True,
+            "pending_clarification": None,
         })
         return ChatResponse(reply=reply, intent="CALCULATION_OK", card_slip=signed_slip)
 
@@ -3932,6 +3996,20 @@ def _process_chat_message_impl(
         and code not in {"04_01", "04_02"}
         and alias not in {"PARTITION_FAMILY", "PARTITION_OTHER"}
     ):
+        save_session_slots(session_id, {
+            "instrument_code": code,
+            "deed_alias": alias,
+            "area_type": "ALL",
+            "city_name": _extract_ap_city_name(text),
+            "beneficiaries": _extract_beneficiaries(text),
+            "execution_date": str(exec_d),
+            "sheet_count": sheet_count,
+            "consideration_value": str(consid_val),
+            "market_value": str(mv_val),
+            "property_subtype": property_subtype,
+            "has_active_calculation": False,
+            "pending_clarification": "jurisdiction",
+        })
         return ChatResponse(
             reply=(
                 "Please specify the property jurisdiction (Gram Panchayat, Municipality, Corporation, "
@@ -4615,17 +4693,21 @@ def _process_chat_message_impl(
     }
 
     signed_slip = sign_and_archive_check_slip(session, card_slip_data)
-    save_session_slots(session_id, {
-        "instrument_code": code,
-        "deed_alias": alias,
-        "area_type": area,
-        "city_name": _extract_ap_city_name(text),
-        "property_subtype": calc_subtype,
-        "execution_date": str(exec_d),
-        "sheet_count": sheet_count,
-        "consideration_value": str(consid_val),
-        "market_value": str(mv_val),
-    })
+    if code not in {"20_01", "20_02", "20_03"} and max(consid_val, mv_val, val, breakdown.chargeable_value) > Decimal("0"):
+        save_session_slots(session_id, {
+            "instrument_code": code,
+            "deed_alias": alias,
+            "area_type": area,
+            "city_name": _extract_ap_city_name(text),
+            "beneficiaries": _extract_beneficiaries(text),
+            "property_subtype": calc_subtype,
+            "execution_date": str(exec_d),
+            "sheet_count": sheet_count,
+            "consideration_value": str(consid_val),
+            "market_value": str(mv_val),
+            "has_active_calculation": True,
+            "pending_clarification": None,
+        })
     return ChatResponse(
         reply=reply, intent="CALCULATION_OK",
         card_slip=signed_slip
